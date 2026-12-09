@@ -251,6 +251,7 @@ pub struct EntityEventView {
     pub book_title: String,
     pub story_index: i64,
     pub chapter_title: String,
+    pub part_title: Option<String>,
     pub event_text: String,
 }
 

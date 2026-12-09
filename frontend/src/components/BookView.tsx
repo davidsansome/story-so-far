@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ArrowLeft,
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
   Download,
-  Minus,
   Pause,
   Play,
-  Plus,
   Shield,
   Trash2,
 } from "lucide-react";
@@ -260,7 +260,7 @@ export const BookView: React.FC<BookViewProps> = ({
               onClick={() => updateSpoilerBoundary(upTo - 1)}
               title="Previous chapter"
             >
-              <Minus size={15} />
+              <ChevronLeft size={16} />
             </button>
             <select
               className="select"
@@ -271,6 +271,7 @@ export const BookView: React.FC<BookViewProps> = ({
               {storyChapters.map((ch) => (
                 <option key={ch.id} value={ch.story_index ?? 0}>
                   Ch {ch.story_index}: {ch.title}
+                  {ch.part_title ? ` (${ch.part_title})` : ""}
                   {ch.is_generated ? "" : " (not generated yet)"}
                 </option>
               ))}
@@ -282,7 +283,7 @@ export const BookView: React.FC<BookViewProps> = ({
               onClick={() => updateSpoilerBoundary(upTo + 1)}
               title="Next chapter"
             >
-              <Plus size={15} />
+              <ChevronRight size={16} />
             </button>
           </div>
         </div>
@@ -436,18 +437,6 @@ export const BookView: React.FC<BookViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            <select
-              className="select"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-            >
-              <option value="">All Categories</option>
-              {(entitiesRes?.categories ?? []).map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
             <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
               <input
                 type="checkbox"
@@ -456,6 +445,19 @@ export const BookView: React.FC<BookViewProps> = ({
               />
               Show minor ({entitiesRes?.minor_count ?? 0})
             </label>
+          </div>
+
+          <div className="chip-row">
+            {["", ...(entitiesRes?.categories ?? [])].map((c) => (
+              <button
+                key={c || "__all"}
+                type="button"
+                className={`chip ${categoryFilter === c ? "active" : ""}`}
+                onClick={() => setCategoryFilter(c)}
+              >
+                {c || "All Categories"}
+              </button>
+            ))}
           </div>
 
           {!entitiesRes?.entities.length ? (

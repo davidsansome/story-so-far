@@ -1059,7 +1059,7 @@ impl Database {
         for (bk_id, bk_title) in chain {
             if bk_id == book_id {
                 let sql = format!(
-                    "SELECT story_index, chapter_title, event_text FROM entity_events WHERE book_id = ? AND entity_id IN ({placeholders}) AND story_index <= ? ORDER BY story_index ASC, id ASC"
+                    "SELECT e.story_index, e.chapter_title, c.part_title, e.event_text FROM entity_events e LEFT JOIN chapters c ON c.book_id = e.book_id AND c.story_index = e.story_index WHERE e.book_id = ? AND e.entity_id IN ({placeholders}) AND e.story_index <= ? ORDER BY e.story_index ASC, e.id ASC"
                 );
                 let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
                 bind_vals.push(bk_id.clone().into());
@@ -1074,7 +1074,8 @@ impl Database {
                         book_title: bk_title.clone(),
                         story_index: r.get(0)?,
                         chapter_title: r.get(1)?,
-                        event_text: r.get(2)?,
+                        part_title: r.get(2)?,
+                        event_text: r.get(3)?,
                     })
                 })?;
                 for ev in rows {
@@ -1082,7 +1083,7 @@ impl Database {
                 }
             } else {
                 let sql = format!(
-                    "SELECT story_index, chapter_title, event_text FROM entity_events WHERE book_id = ? AND entity_id IN ({placeholders}) ORDER BY story_index ASC, id ASC"
+                    "SELECT e.story_index, e.chapter_title, c.part_title, e.event_text FROM entity_events e LEFT JOIN chapters c ON c.book_id = e.book_id AND c.story_index = e.story_index WHERE e.book_id = ? AND e.entity_id IN ({placeholders}) ORDER BY e.story_index ASC, e.id ASC"
                 );
                 let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
                 bind_vals.push(bk_id.clone().into());
@@ -1096,7 +1097,8 @@ impl Database {
                         book_title: bk_title.clone(),
                         story_index: r.get(0)?,
                         chapter_title: r.get(1)?,
-                        event_text: r.get(2)?,
+                        part_title: r.get(2)?,
+                        event_text: r.get(3)?,
                     })
                 })?;
                 for ev in rows {

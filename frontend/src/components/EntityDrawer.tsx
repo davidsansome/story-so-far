@@ -59,7 +59,7 @@ export const EntityDrawer: React.FC<EntityDrawerProps> = ({
               </div>
             )}
 
-            <div className="card" style={{ padding: "0.95rem 1.05rem", marginBottom: "1rem" }}>
+            <div style={{ marginBottom: "1.15rem" }}>
               <div className="small muted" style={{ fontWeight: 600, marginBottom: "0.3rem" }}>
                 SUMMARY AS OF CHAPTER {upTo}
               </div>
@@ -67,15 +67,17 @@ export const EntityDrawer: React.FC<EntityDrawerProps> = ({
                 <RichText text={detail.summary_so_far} onEntityClick={onSelectEntity} />
               </div>
               {detail.current_status && (
-                <div className="small muted" style={{ marginTop: "0.65rem", borderTop: "1px solid var(--surface-2)", paddingTop: "0.5rem" }}>
-                  <strong>Status:</strong>{" "}
-                  <RichText text={detail.current_status} onEntityClick={onSelectEntity} />
+                <div className="drawer-status">
+                  <span className="muted">Status:</span>{" "}
+                  <span className="drawer-status-text">
+                    <RichText text={detail.current_status} onEntityClick={onSelectEntity} />
+                  </span>
                 </div>
               )}
             </div>
 
             <h3 style={{ fontSize: "0.98rem", margin: "0 0 0.75rem" }}>
-              Spoiler-Free Timeline ({detail.timeline.length})
+              Spoiler-Free Timeline
             </h3>
             {detail.timeline.length === 0 ? (
               <p className="small muted">No recorded events up to Chapter {upTo}.</p>
@@ -86,6 +88,7 @@ export const EntityDrawer: React.FC<EntityDrawerProps> = ({
                     <div className="timeline-meta">
                       {ev.book_id !== bookId ? `${ev.book_title} · ` : ""}
                       Ch {ev.story_index}: {ev.chapter_title}
+                      {ev.part_title ? ` (${ev.part_title})` : ""}
                     </div>
                     <div className="small">
                       <RichText text={ev.event_text} onEntityClick={onSelectEntity} />

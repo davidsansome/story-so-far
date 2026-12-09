@@ -90,6 +90,7 @@ export interface EntityEvent {
   book_title: string;
   story_index: number;
   chapter_title: string;
+  part_title: string | null;
   event_text: string;
 }
 
