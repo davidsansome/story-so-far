@@ -1,0 +1,40 @@
+[package]
+name = "storysofar-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+epub = "2"
+local-ip-address = "0.6"
+md-5 = "0.10"
+mime_guess = "2"
+ollama-rs = "0.3"
+regex = "1"
+reqwest = { version = "0.12", features = ["json"] }
+roxmltree = "0.20"
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = "1"
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

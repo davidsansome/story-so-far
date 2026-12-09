@@ -10,19 +10,19 @@ This document captures the system architecture, key design decisions, data model
 Ebook (.epub / .kfx / .kfx-zip)
         │
         ▼
-Format Parsers + Heuristic Front/Back-Matter Filter (src/storysofar/parsers/)
+Native Rust Format Parsers + Front/Back-Matter Filter (crates/storysofar-core/src/parsers/)
         │  Normalized ParsedBook (metadata, cover, ASIN/ISBN, chapters + source_ref)
         ▼
-Rolling Chapter-by-Chapter State Machine (src/storysofar/pipeline/runner.py)
-        │  Calls pluggable LLMProvider (Ollama | Claude CLI | agy CLI)
+Rolling Chapter-by-Chapter State Machine (crates/storysofar-core/src/pipeline/)
+        │  Calls pluggable LLMProvider (Ollama via ollama-rs | Claude CLI | agy CLI)
         ▼
-SQLite Snapshot Store (src/storysofar/db.py → data/storysofar.db)
-        ├──► Local FastAPI Web UI (src/storysofar/app.py + static/)
-        └──► KOReader Auto-Sync API (/api/sync/*) ──► Portable .storysofar.sqlite
-                                                            │
-                                                            ▼
-                                              koreader/storysofar.koplugin/
-                                              (Offline ljsqlite3 + ScrollHtmlWidget)
+Bundled SQLite Snapshot Store (crates/storysofar-core/src/db.rs → storysofar.db)
+        ├──► Tauri v2 Desktop App (src-tauri/) + React/TS/Vite UI (frontend/)
+        └──► Embedded Axum HTTP & KOReader Auto-Sync API (/api/sync/*) ──► .storysofar.sqlite
+                                                                                  │
+                                                                                  ▼
+                                                                    koreader/storysofar.koplugin/
+                                                                    (Offline ljsqlite3 + ScrollHtmlWidget)
 ```
 
 ---
@@ -31,45 +31,25 @@ SQLite Snapshot Store (src/storysofar/db.py → data/storysofar.db)
 
 ```text
 story-so-far/
-├── pyproject.toml                       # Python 3.11+ package & dev dependencies
-├── README.md                            # Human setup guide (server + KOReader)
+├── Cargo.toml                           # Cargo workspace (storysofar-core + storysofar-desktop)
+├── README.md                            # Setup, build, and KOReader guide
 ├── docs/
 │   ├── ARCHITECTURE.md                  # This document
 │   └── API.md                           # Full Web + KOReader Sync API spec
-├── src/storysofar/
-│   ├── app.py                           # FastAPI app, Web API, Sync API, static mounts
-│   ├── cli.py                           # `storysofar` uvicorn CLI entry point
-│   ├── config.py                        # Env-var configuration (Settings)
-│   ├── db.py                            # SQLite schema, migrations, snapshot queries, 4-tier matching
-│   ├── exporter.py                      # Portable .storysofar.json and .storysofar.sqlite exporters
-│   ├── models.py                        # Pydantic models (ParsedBook, StoryBeat, ChapterDeltaOutput, views)
-│   ├── parsers/
-│   │   ├── __init__.py                  # Extension dispatcher (.epub, .kfx, .kfx-zip)
-│   │   ├── epub.py                      # ebooklib + BeautifulSoup EPUB parser
-│   │   ├── kfx.py                       # Pure-Python Amazon Ion 1.0 + CONT/ENTY KFX/KFX-ZIP parser
-│   │   ├── filters.py                   # Automatic front/back-matter heuristic filter
-│   │   └── hashing.py                   # KOReader Kosync partial_md5 + title/author normalizers
-│   ├── providers/
-│   │   ├── __init__.py                  # Provider factory + parallel detect_providers()
-│   │   ├── base.py                      # LLMProvider ABC, JSON envelope unwrapping, Pydantic retry loop
-│   │   ├── ollama.py                    # Async Ollama /api/chat provider + /api/tags model listing
-│   │   └── cli_providers.py             # Claude Code CLI & Antigravity CLI subprocess providers
-│   ├── pipeline/
-│   │   └── runner.py                    # Rolling state machine, chunking sub-pass, entity tag resolver
-│   └── static/
-│       ├── index.html                   # Single-page light-mode UI (zero Node build step)
-│       ├── styles.css                   # Light paper theme, subtle highlights, entity links
-│       └── app.js                       # Library, Spoiler Shield, rich text renderer, entity drawer
-├── koreader/storysofar.koplugin/
-│   ├── _meta.lua                        # Plugin registration
-│   ├── main.lua                         # Menus, gestures, auto chapter detection, Dict + Highlight hooks
-│   ├── store.lua                        # Offline ljsqlite3 queries + On This Page & highlight matching
-│   ├── sync.lua                         # HTTP client for /api/sync/* + atomic ETag downloads
-│   └── ui.lua                           # ScrollHtmlWidget dialogs (highlights + tappable entity links)
-└── tests/
-    ├── test_parsers.py                  # EPUB, synthetic binary Ion KFX/KFX-ZIP, DRM detection
-    ├── test_pipeline_and_api.py         # Zero-spoiler boundaries, merges, series, chunking, FastAPI
-    └── test_sync_api.py                 # 4-tier matching, partial_md5, sidecar SQLite, 304 ETag
+├── crates/storysofar-core/              # Pure Rust core library & embedded Axum server
+│   ├── src/
+│   │   ├── config.rs                    # Persistent config.json + env-var overrides
+│   │   ├── models.rs                    # Serde models & schemars JSON schemas
+│   │   ├── db.rs                        # Bundled SQLite (rusqlite), migrations, 4-tier matching
+│   │   ├── exporter.rs                  # Portable .storysofar.json and .storysofar.sqlite exporters
+│   │   ├── server.rs                    # Axum Web API + KOReader Sync API + static serving
+│   │   ├── parsers/                     # epub.rs, kfx.rs (Ion 1.0), filters.rs, hashing.rs
+│   │   ├── providers/                   # ollama.rs (ollama-rs), cli.rs (claude & agy), retry loop
+│   │   └── pipeline/                    # Rolling state machine, chunking, [[entity_id|Label]] resolver
+│   └── tests/                           # Parser, pipeline, Web API, and KOReader Sync tests
+├── src-tauri/                           # Tauri v2 desktop shell (window, system tray, Axum startup)
+├── frontend/                            # React + TypeScript + Vite desktop/LAN web UI
+└── koreader/storysofar.koplugin/        # Native KOReader Lua plugin (unchanged)
 ```
 
 ---

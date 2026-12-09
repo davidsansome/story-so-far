@@ -1,0 +1,146 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use storysofar_core::config::AppConfig;
+use storysofar_core::server::{build_router, AppState};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+use tracing::{error, info};
+
+struct DesktopState {
+    api_base_url: String,
+    app_state: AppState,
+}
+
+#[tauri::command]
+fn get_api_base_url(state: State<'_, DesktopState>) -> String {
+    state.api_base_url.clone()
+}
+
+#[tauri::command]
+fn open_data_dir(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    let dir = state.app_state.config_snapshot().data_dir;
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+fn find_static_dir() -> Option<PathBuf> {
+    // When running in dev or release, serve frontend/dist over LAN if present
+    let candidates = [
+        PathBuf::from("frontend/dist"),
+        PathBuf::from("../frontend/dist"),
+    ];
+    for c in candidates {
+        if c.join("index.html").is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "storysofar_core=info,storysofar_desktop=info".into()),
+        )
+        .try_init();
+
+    let config = AppConfig::load_or_default();
+    let app_state = AppState::new(config.clone()).expect("Failed to initialize StorySoFar state");
+    let bind_host = config.server_host.clone();
+    let bind_port = config.server_port;
+    let api_base_url = format!("http://127.0.0.1:{bind_port}");
+
+    let server_state = app_state.clone();
+    let static_dir = find_static_dir();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(DesktopState {
+            api_base_url,
+            app_state: app_state.clone(),
+        })
+        .invoke_handler(tauri::generate_handler![get_api_base_url, open_data_dir])
+        .setup(move |app| {
+            // Spawn the embedded Axum server on Tauri's async runtime
+            let addr_str = format!("{bind_host}:{bind_port}");
+            tauri::async_runtime::spawn(async move {
+                let router = build_router(server_state, static_dir);
+                match addr_str.parse::<SocketAddr>() {
+                    Ok(addr) => match tokio::net::TcpListener::bind(addr).await {
+                        Ok(listener) => {
+                            info!("StorySoFar embedded server listening on http://{addr}");
+                            if let Err(err) = axum::serve(listener, router).await {
+                                error!("Embedded server error: {err}");
+                            }
+                        }
+                        Err(err) => {
+                            error!("Failed to bind StorySoFar server to {addr}: {err}");
+                        }
+                    },
+                    Err(err) => {
+                        error!("Invalid bind address '{addr_str}': {err}");
+                    }
+                }
+            });
+
+            // System tray so generation & KOReader Wi-Fi sync can keep running in the background
+            let show_item = MenuItem::with_id(app, "show", "Open StorySoFar", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit StorySoFar", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let tray = TrayIconBuilder::with_id("main-tray")
+                .icon(tauri::include_image!("icons/32x32.png"))
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("StorySoFar — Ebook Companion & Sync Server")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+            app.manage(tray);
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let close_to_tray = app_state.config_snapshot().close_to_tray;
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running StorySoFar Tauri application");
+}
