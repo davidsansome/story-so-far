@@ -87,7 +87,7 @@ pub struct EntityUpdate {
     pub prominence: Prominence,
     /// Short status as of the end of this chapter.
     pub current_status: String,
-    /// Concise 1-3 sentence cumulative summary of who/what this entity is and what has happened to them up through this chapter.
+    /// Concise 1-3 sentence CUMULATIVE summary of who/what this entity is and their key actions/history across all chapters through this one. When updating an existing entity, preserve key earlier facts from its prior `summary` in the registry and integrate new developments rather than replacing it with just a current status.
     pub summary_so_far: String,
     /// Concise 1-2 sentence summary of what specifically happened with this entity in this chapter.
     pub chapter_event: String,

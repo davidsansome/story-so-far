@@ -34,9 +34,10 @@ RULES:
    - Track notable characters AND notable objects/world elements across any genre (towns, cities, planets, spaceships, species, factions, artifacts, technologies, institutions, etc.).
    - Seed categories: {}. You may introduce a new concise category (e.g., "Species", "Event", "Technology") if this book clearly warrants one, and always use `subtype` for specific genre tags (e.g., "Spaceship", "Planet", "Guild").
    - Assign `prominence`: "Major" (central to the plot), "Secondary" (notable/recurring), or "Minor" (briefly relevant). Skip completely trivial one-off background mentions.
-   - DELTA ONLY: Only include entities that are newly introduced, updated, aliased, promoted, or merged in THIS chapter. Reuse the exact `entity_id` from the provided registry when updating an existing entity.
+   - DELTA ONLY: Only include entities that are newly introduced, updated, aliased, promoted, or merged in THIS chapter. Reuse the exact `entity_id` from the provided registry when updating an existing entity. Do NOT emit an update for an existing entity if it is only mentioned in passing with no new facts, relationships, or status changes.
    - ALIASES & MERGES: If an existing entity (e.g., "the Stranger") is revealed in this chapter to be another existing entity (e.g., "Marcus Vance"), emit the unified entity with `merged_from_ids` containing the old entity's `entity_id`, and include the old name in `aliases`.
-   - Write `summary_so_far` and `current_status` strictly as of the END of this chapter, and `chapter_event` describing what specifically happened to/with this entity in THIS chapter.
+   - CUMULATIVE `summary_so_far`: Write a concise 1-3 sentence cumulative summary of who/what this entity is and their key actions/history through the END of this chapter. When updating an existing entity, build on its prior `summary` from the registry (when provided) by preserving its core identity and key earlier actions/events, then folding in new developments from this chapter (condensing only if needed to stay 1-3 sentences). Do NOT erase earlier history when an entity's status changes (e.g., dies, departs, is captured) or when they are only briefly referenced.
+   - Put the short present-tense state as of the end of this chapter (e.g., "Deceased", "Aboard the Meridian") in `current_status`, and reserve `chapter_event` for what specifically happened to/with this entity in THIS chapter.
 
 Return ONLY valid JSON matching the requested schema."#,
         SEED_CATEGORIES.join(", ")
@@ -104,22 +105,93 @@ fn split_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn format_entity_registry(entities: &[EntitySnapshotView]) -> String {
+const REGISTRY_NAME_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "into", "over", "under", "about",
+    "doctor", "prof", "professor", "captain", "commander", "general", "colonel", "major",
+    "sergeant", "lieutenant", "admiral", "officer", "agent", "inspector", "detective",
+    "lord", "lady", "king", "queen", "prince", "princess", "duke", "duchess", "baron",
+    "count", "sir", "dame", "master", "mistress", "elder", "chief", "high", "grand",
+    "saint", "father", "mother", "brother", "sister", "uncle", "aunt", "mister", "miss",
+    "mrs", "ms", "mr", "dr", "st",
+    "station", "planet", "city", "town", "village", "house", "order", "guild", "empire",
+    "kingdom", "republic", "federation", "council", "ship", "vessel", "starship", "base",
+];
+
+fn tokenize_words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn name_matches_chapter(name: &str, chapter_lower: &str, chapter_words: &HashSet<String>) -> bool {
+    let trimmed = name.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if tokens.is_empty() {
+        return false;
+    }
+
+    if tokens.len() == 1 {
+        return chapter_words.contains(tokens[0]);
+    }
+
+    if chapter_lower.contains(&trimmed) {
+        return true;
+    }
+
+    tokens.iter().any(|t| {
+        t.chars().count() >= 4
+            && !REGISTRY_NAME_STOPWORDS.contains(t)
+            && chapter_words.contains(*t)
+    })
+}
+
+fn entity_appears_in_chapter(
+    entity: &EntitySnapshotView,
+    chapter_lower: &str,
+    chapter_words: &HashSet<String>,
+) -> bool {
+    if name_matches_chapter(&entity.canonical_name, chapter_lower, chapter_words) {
+        return true;
+    }
+    entity
+        .aliases
+        .iter()
+        .any(|alias| name_matches_chapter(alias, chapter_lower, chapter_words))
+}
+
+fn format_entity_registry(entities: &[EntitySnapshotView], chapter_text: &str) -> String {
     if entities.is_empty() {
         return "(None tracked yet — this is the start of the story.)".to_string();
     }
+    let chapter_lower = chapter_text.to_lowercase();
+    let chapter_words = tokenize_words(chapter_text);
+
     let compact: Vec<_> = entities
         .iter()
         .map(|e| {
-            json!({
-                "entity_id": e.entity_id,
-                "name": e.canonical_name,
-                "aliases": e.aliases,
-                "category": e.category,
-                "subtype": e.subtype,
-                "prominence": e.prominence,
-                "status": e.current_status,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("entity_id".into(), json!(e.entity_id));
+            obj.insert("name".into(), json!(e.canonical_name));
+            obj.insert("aliases".into(), json!(e.aliases));
+            obj.insert("category".into(), json!(e.category));
+            obj.insert("subtype".into(), json!(e.subtype));
+            obj.insert("prominence".into(), json!(e.prominence));
+            obj.insert("status".into(), json!(e.current_status));
+            if !e.summary_so_far.is_empty()
+                && entity_appears_in_chapter(e, &chapter_lower, &chapter_words)
+            {
+                obj.insert("summary".into(), json!(e.summary_so_far));
+            }
+            serde_json::Value::Object(obj)
         })
         .collect();
     serde_json::to_string(&compact).unwrap_or_else(|_| "[]".to_string())
@@ -338,6 +410,7 @@ pub async fn process_book(
                 String::new()
             };
 
+            let chapter_search_text = format!("{}\n{}", ch.title, ch.text);
             let user_prompt = format!(
                 "Book: {} by {}\n{part_line}Current Chapter: #{story_idx} — {}\n\n{series_line}STORY SO FAR (through Chapter {}):\n{prev_story_block}\n\nKNOWN ENTITIES REGISTRY (as of Chapter {}):\n{}\n\n{material_label}:\n{material}",
                 book.title,
@@ -345,7 +418,7 @@ pub async fn process_book(
                 ch.title,
                 story_idx - 1,
                 story_idx - 1,
-                format_entity_registry(&existing_entities)
+                format_entity_registry(&existing_entities, &chapter_search_text)
             );
 
             let delta: ChapterDeltaOutput =
@@ -632,5 +705,68 @@ impl BookGenerationManager {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn sample_entity(id: &str, name: &str, aliases: &[&str], summary: &str) -> EntitySnapshotView {
+        EntitySnapshotView {
+            entity_id: id.to_string(),
+            canonical_name: name.to_string(),
+            aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            category: "Character".to_string(),
+            subtype: Some("Scientist".to_string()),
+            prominence: "Secondary".to_string(),
+            current_status: "Deceased".to_string(),
+            summary_so_far: summary.to_string(),
+            last_updated_chapter: 10,
+        }
+    }
+
+    #[test]
+    fn registry_includes_summary_only_for_entities_in_chapter() {
+        let entities = vec![
+            sample_entity(
+                "ent_erma",
+                "Doctor Erma Lante",
+                &[],
+                "Lead scientist who created the Modified Humans.",
+            ),
+            sample_entity(
+                "ent_marcus",
+                "Marcus Vance",
+                &["The Stranger"],
+                "Elena's brother from Ganymede.",
+            ),
+            sample_entity(
+                "ent_unused",
+                "Doctor Kaelen",
+                &[],
+                "Unrelated character not in this chapter.",
+            ),
+        ];
+
+        let chapter_text = "They reviewed Lante's old research notes while the doctor spoke with The Stranger.";
+        let raw = format_entity_registry(&entities, chapter_text);
+        let parsed: Vec<Value> = serde_json::from_str(&raw).unwrap();
+
+        let erma = parsed.iter().find(|v| v["entity_id"] == "ent_erma").unwrap();
+        assert_eq!(
+            erma["summary"].as_str(),
+            Some("Lead scientist who created the Modified Humans.")
+        );
+
+        let marcus = parsed.iter().find(|v| v["entity_id"] == "ent_marcus").unwrap();
+        assert_eq!(
+            marcus["summary"].as_str(),
+            Some("Elena's brother from Ganymede.")
+        );
+
+        let unused = parsed.iter().find(|v| v["entity_id"] == "ent_unused").unwrap();
+        assert!(unused.get("summary").is_none());
     }
 }
