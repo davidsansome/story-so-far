@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StorySoFar — Spoiler-Free Ebook Companion</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button id="home-btn" class="brand" type="button">
+        <span class="brand-icon">📖</span>
+        <span>StorySoFar</span>
+      </button>
+      <div class="topbar-actions">
+        <button id="open-upload-btn" class="btn btn-primary" type="button">+ Add Book</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LIBRARY VIEW -->
+    <section id="library-view">
+      <div class="section-header">
+        <div>
+          <h1>Your Library</h1>
+          <p class="muted">Pre-generated, zero-spoiler recaps and character/object guides for EPUB &amp; KFX books.</p>
+        </div>
+      </div>
+      <div id="library-grid" class="book-grid"></div>
+      <div id="library-empty" class="empty-state hidden">
+        <h2>No books yet</h2>
+        <p class="muted">Upload a DRM-free <code>.epub</code>, <code>.kfx</code>, or <code>.kfx-zip</code> to generate spoiler-free summaries.</p>
+        <button id="empty-upload-btn" class="btn btn-primary" type="button">+ Add Your First Book</button>
+      </div>
+    </section>
+
+    <!-- READER COMPANION VIEW -->
+    <section id="reader-view" class="hidden">
+      <div class="reader-header">
+        <button id="back-to-library" class="btn btn-ghost" type="button">← Library</button>
+        <div class="reader-title-block">
+          <div class="reader-meta-row">
+            <span id="reader-series-badge" class="badge badge-accent hidden"></span>
+            <span id="reader-format-badge" class="badge"></span>
+            <span id="reader-status-badge" class="badge"></span>
+          </div>
+          <h1 id="reader-title"></h1>
+          <p id="reader-author" class="muted"></p>
+        </div>
+        <div class="reader-header-actions">
+          <button id="gen-toggle-btn" class="btn btn-secondary" type="button">Resume</button>
+          <a id="export-json-btn" class="btn btn-ghost" download>Export JSON</a>
+          <a id="export-sqlite-btn" class="btn btn-ghost" download>Export SQLite</a>
+        </div>
+      </div>
+
+      <!-- GENERATION PROGRESS BAR -->
+      <div id="reader-gen-banner" class="gen-banner hidden">
+        <div class="gen-banner-row">
+          <span id="reader-gen-text">Generating summaries...</span>
+          <span id="reader-gen-provider" class="muted"></span>
+        </div>
+        <div class="progress-track">
+          <div id="reader-gen-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <p id="reader-gen-error" class="error-text hidden"></p>
+      </div>
+
+      <!-- SPOILER SHIELD PROGRESS BAR -->
+      <div class="spoiler-shield">
+        <div class="shield-label">
+          <span class="shield-icon">🛡️</span>
+          <strong>No spoilers past:</strong>
+        </div>
+        <div class="shield-controls">
+          <button id="prev-ch-btn" class="btn btn-icon" type="button" title="Previous chapter">−</button>
+          <select id="chapter-select" class="select"></select>
+          <button id="next-ch-btn" class="btn btn-icon" type="button" title="Next chapter">+</button>
+        </div>
+      </div>
+
+      <!-- TABS -->
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="story" type="button">Story So Far</button>
+        <button class="tab" data-tab="recaps" type="button">Chapter Recaps</button>
+        <button class="tab" data-tab="entities" type="button">Characters &amp; Objects</button>
+        <button class="tab" data-tab="chapters" type="button">Chapters &amp; Settings</button>
+      </nav>
+
+      <!-- TAB: STORY SO FAR -->
+      <div id="tab-story" class="tab-panel">
+        <details id="prior-series-box" class="card prior-series hidden">
+          <summary><strong>Previously in this series</strong> (click to expand)</summary>
+          <div id="prior-series-text" class="prose"></div>
+        </details>
+        <div class="card">
+          <div class="card-header">
+            <h2 id="story-heading">Story So Far</h2>
+            <div class="story-toolbar">
+              <label class="muted small" for="recent-window-select">Highlight:</label>
+              <select id="recent-window-select" class="select select-sm">
+                <option value="2" selected>Last 2 chapters</option>
+                <option value="1">Last 1 chapter</option>
+                <option value="0">Off</option>
+              </select>
+            </div>
+          </div>
+          <div id="story-so-far-text" class="prose"></div>
+        </div>
+      </div>
+
+      <!-- TAB: CHAPTER RECAPS -->
+      <div id="tab-recaps" class="tab-panel hidden">
+        <div class="toolbar">
+          <span id="recaps-count" class="muted small"></span>
+          <label class="toggle-label">
+            <input id="recaps-newest-first" type="checkbox" checked />
+            <span>Newest chapters first</span>
+          </label>
+        </div>
+        <div id="recaps-list" class="stack"></div>
+      </div>
+
+      <!-- TAB: CHARACTERS & OBJECTS -->
+      <div id="tab-entities" class="tab-panel hidden">
+        <div class="entity-controls">
+          <input id="entity-search" class="input" type="search" placeholder="Search character, ship, planet, alias..." />
+          <label class="toggle-label">
+            <input id="show-minor-toggle" type="checkbox" />
+            <span id="show-minor-label">Show Minor</span>
+          </label>
+        </div>
+        <div id="category-chips" class="chip-row"></div>
+        <div id="entities-grid" class="entity-grid"></div>
+      </div>
+
+      <!-- TAB: CHAPTERS & SETTINGS -->
+      <div id="tab-chapters" class="tab-panel hidden">
+        <div class="card">
+          <h3>Generation Provider</h3>
+          <p class="muted small">You can switch providers or models at any time and resume from the last completed chapter.</p>
+          <div class="inline-form">
+            <select id="resume-provider" class="select"></select>
+            <select id="resume-model" class="select"></select>
+            <button id="resume-with-provider-btn" class="btn btn-primary" type="button">Start / Resume</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Detected Chapters</h3>
+            <button id="delete-book-btn" class="btn btn-danger-ghost" type="button">Delete Book</button>
+          </div>
+          <div id="chapters-table" class="chapter-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- UPLOAD MODAL -->
+  <div id="upload-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Add Ebook</h2>
+        <button id="close-upload-btn" class="btn btn-icon" type="button">✕</button>
+      </div>
+      <form id="upload-form" class="form-stack">
+        <label class="field">
+          <span>Ebook file (<code>.epub</code>, <code>.kfx</code>, <code>.kfx-zip</code>)</span>
+          <input id="upload-file" type="file" accept=".epub,.kfx,.kfx-zip" required />
+        </label>
+
+        <label class="field">
+          <span>AI Provider</span>
+          <select id="upload-provider" class="select"></select>
+        </label>
+
+        <label class="field">
+          <span>Model</span>
+          <select id="upload-model" class="select"></select>
+        </label>
+
+        <label class="field">
+          <span>Continue from previous book in series (optional)</span>
+          <select id="upload-prev-book" class="select">
+            <option value="">Standalone book (fresh start)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Series name override (optional)</span>
+          <input id="upload-series-name" class="input" type="text" placeholder="Auto-detected from ebook metadata if present" />
+        </label>
+
+        <p id="upload-error" class="error-text hidden"></p>
+
+        <div class="modal-footer">
+          <button id="cancel-upload-btn" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="submit-upload-btn" class="btn btn-primary" type="submit">Upload &amp; Generate</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ENTITY DETAIL DRAWER -->
+  <div id="entity-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div class="entity-modal-title-wrap">
+          <div class="entity-title-row">
+            <h2 id="entity-detail-name"></h2>
+            <span id="entity-detail-prominence" class="prominence-icon-wrap"></span>
+          </div>
+          <p id="entity-detail-subtype" class="entity-subtype hidden"></p>
+          <p id="entity-detail-aliases" class="muted small hidden"></p>
+        </div>
+        <button id="close-entity-btn" class="btn btn-icon" type="button">✕</button>
+      </div>
+      <div class="entity-detail-body">
+        <div class="status-pill-row">
+          <span class="muted small">Current Status:</span>
+          <strong id="entity-detail-status" class="entity-status"></strong>
+        </div>
+        <div class="prose" id="entity-detail-summary"></div>
+        <h3>Timeline So Far</h3>
+        <div id="entity-detail-timeline" class="timeline"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
