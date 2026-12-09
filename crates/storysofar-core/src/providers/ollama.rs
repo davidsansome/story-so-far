@@ -62,11 +62,18 @@ impl LLMProvider for OllamaProvider {
         on_token: Option<StreamTokenCallback>,
     ) -> Result<String, ProviderError> {
         let url = format!("{}/api/chat", self.base_url);
+        let num_ctx: u32 = std::env::var("STORYSOFAR_OLLAMA_NUM_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16_384);
         let payload = json!({
             "model": self.model,
             "stream": true,
             "format": json_schema,
-            "options": { "temperature": 0.2 },
+            "options": {
+                "temperature": 0.2,
+                "num_ctx": num_ctx
+            },
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
