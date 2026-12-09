@@ -244,9 +244,16 @@ function HtmlDialog:onTapClose(_, ges)
     return false
 end
 
+function HtmlDialog:onShow()
+    UIManager:setDirty(self, function()
+        return "ui", self.frame and self.frame.dimen
+    end)
+    return true
+end
+
 function HtmlDialog:onCloseWidget()
     UIManager:setDirty(nil, function()
-        return "ui", self.frame and self.frame.dimen
+        return "flashui", self.frame and self.frame.dimen
     end)
 end
 

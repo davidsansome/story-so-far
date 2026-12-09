@@ -148,15 +148,37 @@ end
 -- Current Page Text & Chapter Auto-Detection (Zero Spoilers)
 -- ---------------------------------------------------------------------------
 
+function StorySoFar:getCurrentPageNumber()
+    if self.ui and self.ui.getCurrentPage then
+        local ok, p = pcall(function() return self.ui:getCurrentPage() end)
+        if ok and type(p) == "number" and p >= 1 then
+            return p
+        end
+    end
+    if self.ui and self.ui.paging and self.ui.paging.current_page then
+        return self.ui.paging.current_page
+    end
+    if self.ui and self.ui.document and self.ui.document.getCurrentPage then
+        local ok, p = pcall(function() return self.ui.document:getCurrentPage() end)
+        if ok and type(p) == "number" and p >= 1 then
+            return p
+        end
+    end
+    if self.ui and self.ui.view and self.ui.view.state and self.ui.view.state.page then
+        return self.ui.view.state.page
+    end
+    return 1
+end
+
 function StorySoFar:getCurrentPageText()
     if not self.ui or not self.ui.document then return "" end
     local doc = self.ui.document
 
     -- CREngine (EPUB / FB2 / MOBI)
-    if doc.getTextFromXPointers and self.ui.view and self.ui.view.state then
+    if doc.getTextFromXPointers then
         local ok, text = pcall(function()
             local start_xp = doc:getXPointer()
-            local next_page = (self.ui.view.state.page or 1) + 1
+            local next_page = self:getCurrentPageNumber() + 1
             local end_xp = doc.getPageXPointer and doc:getPageXPointer(next_page) or nil
             if start_xp and end_xp then
                 return doc:getTextFromXPointers(start_xp, end_xp)
@@ -169,9 +191,9 @@ function StorySoFar:getCurrentPageText()
     end
 
     -- MuPDF / PDF / DjVu fallback
-    if doc.getPageText and self.ui.view and self.ui.view.state then
+    if doc.getPageText then
         local ok, text = pcall(function()
-            local p = self.ui.view.state.page or 1
+            local p = self:getCurrentPageNumber()
             local t = doc:getPageText(p)
             if type(t) == "string" then return t end
             if type(t) == "table" then
@@ -204,33 +226,206 @@ local function normalize_title(t)
     return t:lower():gsub("[^%w]+", " "):match("^%s*(.-)%s*$") or ""
 end
 
+local function titles_contain_whole_words(a, b)
+    if a == "" or b == "" then return false end
+    local shorter, longer = a, b
+    if #a > #b then
+        shorter, longer = b, a
+    end
+    -- Avoid short/numeric tokens like "1", "2", "ii" matching unrelated titles
+    if #shorter < 4 then return false end
+    return (" " .. longer .. " "):find(" " .. shorter .. " ", 1, true) ~= nil
+end
+
+local function chapter_word_midpoints(chapters)
+    local total = 0
+    for _, ch in ipairs(chapters) do
+        total = total + math.max(0, tonumber(ch.word_count) or 0)
+    end
+    local midpoints = {}
+    if total > 0 then
+        local acc = 0
+        for i, ch in ipairs(chapters) do
+            local wc = math.max(0, tonumber(ch.word_count) or 0)
+            midpoints[i] = (acc + wc * 0.5) / total
+            acc = acc + wc
+        end
+    else
+        local n = math.max(1, #chapters)
+        for i = 1, #chapters do
+            midpoints[i] = (i - 0.5) / n
+        end
+    end
+    return midpoints, total
+end
+
+local function find_matching_chapters(chapters, norm_target, field)
+    if norm_target == "" then return {} end
+    local exact = {}
+    local fuzzy = {}
+    for i, ch in ipairs(chapters) do
+        local norm_val = normalize_title(ch[field])
+        if norm_val ~= "" then
+            if norm_val == norm_target then
+                table.insert(exact, { idx = i, ch = ch })
+            elseif titles_contain_whole_words(norm_val, norm_target) then
+                table.insert(fuzzy, { idx = i, ch = ch })
+            end
+        end
+    end
+    if #exact > 0 then return exact end
+    return fuzzy
+end
+
+local function filter_by_part_ancestors(candidates, norm_ancestors)
+    if #norm_ancestors == 0 then return {} end
+    local exact = {}
+    local fuzzy = {}
+    for _, cand in ipairs(candidates) do
+        local norm_part = normalize_title(cand.ch.part_title)
+        if norm_part ~= "" then
+            local matched_exact = false
+            local matched_fuzzy = false
+            for _, anc in ipairs(norm_ancestors) do
+                if anc ~= "" then
+                    if norm_part == anc then
+                        matched_exact = true
+                        break
+                    elseif titles_contain_whole_words(norm_part, anc) then
+                        matched_fuzzy = true
+                    end
+                end
+            end
+            if matched_exact then
+                table.insert(exact, cand)
+            elseif matched_fuzzy then
+                table.insert(fuzzy, cand)
+            end
+        end
+    end
+    if #exact > 0 then return exact end
+    return fuzzy
+end
+
+function StorySoFar:getCurrentTocPath(pageno)
+    local toc = self.ui and self.ui.toc
+    if not toc then return {} end
+
+    -- Prefer XPointer on CREngine (EPUB/MOBI/FB2) for mid-page chapter accuracy,
+    -- falling back to numeric page number.
+    local pos = pageno
+    if self.ui.document and self.ui.document.getXPointer then
+        local ok, xp = pcall(function() return self.ui.document:getXPointer() end)
+        if ok and type(xp) == "string" and xp ~= "" then
+            pos = xp
+        end
+    end
+
+    local function query_path(target)
+        if toc.getFullTocTitleByPage then
+            local ok, list = pcall(function() return toc:getFullTocTitleByPage(target) end)
+            if ok and type(list) == "table" and #list > 0 then
+                return list
+            end
+        end
+        if toc.getTocTitleByPage then
+            local ok, t = pcall(function() return toc:getTocTitleByPage(target) end)
+            if ok and type(t) == "string" and t ~= "" then
+                return { t }
+            end
+        end
+        return {}
+    end
+
+    local path = query_path(pos)
+    if #path == 0 and pos ~= pageno then
+        path = query_path(pageno)
+    end
+    return path
+end
+
 function StorySoFar:detectCurrentChapterIndex(store)
     local chapters = store:getStoryChapters()
     if #chapters == 0 then return 0 end
 
-    local pageno = self.ui.view and self.ui.view.state and self.ui.view.state.page or 1
-    local toc_title = nil
-    if self.ui.toc and self.ui.toc.getTocTitleByPage then
-        local ok, t = pcall(function() return self.ui.toc:getTocTitleByPage(pageno) end)
-        if ok and t and t ~= "" then
-            toc_title = t
+    local pageno = self:getCurrentPageNumber()
+    local total_pages = 1
+    if self.ui and self.ui.document and self.ui.document.getPageCount then
+        local ok, cnt = pcall(function() return self.ui.document:getPageCount() end)
+        if ok and type(cnt) == "number" and cnt >= 1 then
+            total_pages = cnt
         end
     end
+    local ratio = math.max(0, math.min(1, (pageno - 1) / math.max(1, total_pages)))
+    local midpoints, total_words = chapter_word_midpoints(chapters)
 
-    if toc_title then
-        local norm_toc = normalize_title(toc_title)
-        for _, ch in ipairs(chapters) do
-            local norm_ch = normalize_title(ch.title)
-            if norm_ch ~= "" and (norm_ch == norm_toc or norm_ch:find(norm_toc, 1, true) or norm_toc:find(norm_ch, 1, true)) then
-                -- Strictly no spoilers: if reading Chapter N, cap at Chapter N - 1
-                return math.max(0, ch.story_index - 1)
+    local function pick_best_candidate(candidates, norm_ancestors)
+        if #candidates == 0 then return nil end
+        if #candidates == 1 then return candidates[1].ch end
+
+        local by_part = filter_by_part_ancestors(candidates, norm_ancestors)
+        if #by_part == 1 then return by_part[1].ch end
+        local pool = (#by_part > 0) and by_part or candidates
+
+        local best = pool[1]
+        local best_dist = math.abs((midpoints[best.idx] or 0) - ratio)
+        for i = 2, #pool do
+            local cand = pool[i]
+            local dist = math.abs((midpoints[cand.idx] or 0) - ratio)
+            if dist < best_dist then
+                best = cand
+                best_dist = dist
+            end
+        end
+        return best.ch
+    end
+
+    local toc_path = self:getCurrentTocPath(pageno)
+    if #toc_path > 0 then
+        -- 1. Try matching from innermost to outermost TOC title against chapter.title
+        for i = #toc_path, 1, -1 do
+            local norm_toc = normalize_title(toc_path[i])
+            local candidates = find_matching_chapters(chapters, norm_toc, "title")
+            if #candidates > 0 then
+                local norm_ancestors = {}
+                for j = 1, i - 1 do
+                    table.insert(norm_ancestors, normalize_title(toc_path[j]))
+                end
+                local matched = pick_best_candidate(candidates, norm_ancestors)
+                if matched then
+                    -- Strictly no spoilers: if reading Chapter N, cap at Chapter N - 1
+                    return math.max(0, matched.story_index - 1)
+                end
+            end
+        end
+
+        -- 2. If user is on a Part divider page (or TOC only lists parts),
+        --    match against chapter.part_title and disambiguate by reading progress.
+        for i = #toc_path, 1, -1 do
+            local norm_toc = normalize_title(toc_path[i])
+            local candidates = find_matching_chapters(chapters, norm_toc, "part_title")
+            if #candidates > 0 then
+                local matched = pick_best_candidate(candidates, {})
+                if matched then
+                    return math.max(0, matched.story_index - 1)
+                end
             end
         end
     end
 
-    -- Fallback: proportional page estimate capped conservatively
-    local total_pages = self.ui.document and self.ui.document:getPageCount() or 1
-    local ratio = math.max(0, math.min(1, (pageno - 1) / math.max(1, total_pages)))
+    -- Fallback: proportional reading position (word-count weighted when available)
+    if total_words > 0 then
+        local target_words = ratio * total_words
+        local acc = 0
+        for _, ch in ipairs(chapters) do
+            acc = acc + math.max(0, tonumber(ch.word_count) or 0)
+            if acc >= target_words then
+                return math.max(0, ch.story_index - 1)
+            end
+        end
+        return chapters[#chapters].story_index
+    end
+
     return math.floor(ratio * #chapters)
 end
 
