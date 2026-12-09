@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::models::ModelInfo;
+use crate::progress::{StreamChunk, StreamTokenCallback};
 use crate::providers::{LLMProvider, ProviderError};
 use async_trait::async_trait;
 use regex::Regex;
@@ -8,7 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
@@ -105,11 +106,66 @@ fn spawn_command(exe: &Path, args: &[String]) -> Command {
     }
 }
 
-async fn run_cli_with_stdin(
+/// Extract streaming text/JSON/thinking delta from a `stream-json` NDJSON event line (Claude CLI / agy CLI).
+/// Returns `(is_thinking, delta_text)`.
+fn extract_stream_json_delta(obj: &Value) -> Option<(bool, String)> {
+    // 1. Anthropic / Claude CLI `stream_event` wrapper
+    if let Some(ev) = obj.get("event") {
+        if let Some(delta) = ev.get("delta") {
+            if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
+                return Some((true, th.to_string()));
+            }
+            if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                return Some((false, t.to_string()));
+            }
+            if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                return Some((false, pj.to_string()));
+            }
+        }
+    }
+    // 2. Direct delta object
+    if let Some(delta) = obj.get("delta") {
+        if let Some(t) = delta.as_str() {
+            return Some((false, t.to_string()));
+        }
+        if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
+            return Some((true, th.to_string()));
+        }
+        if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+            return Some((false, t.to_string()));
+        }
+    }
+    // 3. Assistant message content array (Claude CLI / agy CLI message chunk)
+    if obj.get("type").and_then(|v| v.as_str()) == Some("assistant") {
+        if let Some(blocks) = obj
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+        {
+            let mut out = String::new();
+            for blk in blocks {
+                if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                } else if let Some(inp) = blk.get("input") {
+                    if let Ok(s) = serde_json::to_string(inp) {
+                        out.push_str(&s);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return Some((false, out));
+            }
+        }
+    }
+    None
+}
+
+async fn run_cli_streaming(
     cli_path: &str,
     args: &[String],
     stdin_text: &str,
     timeout_secs: u64,
+    on_token: Option<StreamTokenCallback>,
 ) -> Result<String, ProviderError> {
     let resolved = resolve_cli_path(cli_path).ok_or_else(|| {
         ProviderError::Message(format!(
@@ -131,36 +187,96 @@ async fn run_cli_with_stdin(
         let _ = stdin.shutdown().await;
     }
 
-    let output = timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ProviderError::Message(format!("CLI '{cli_path}' has no stdout.")))?;
+    let mut stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let _ = err_pipe.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    let read_fut = async {
+        let mut reader = BufReader::new(stdout).lines();
+        let mut streamed_text = String::new();
+        let mut final_result_line: Option<String> = None;
+        let mut all_lines = Vec::new();
+
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            all_lines.push(trimmed.to_string());
+
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some((is_thinking, delta)) = extract_stream_json_delta(&obj) {
+                    if !delta.is_empty() {
+                        if !is_thinking {
+                            streamed_text.push_str(&delta);
+                        }
+                        if let Some(ref cb) = on_token {
+                            let est_tokens = ((delta.len().max(1) + 3) / 4) as u64;
+                            if is_thinking {
+                                cb(StreamChunk::Thinking(&delta, est_tokens));
+                            } else {
+                                cb(StreamChunk::Content(&delta, est_tokens));
+                            }
+                        }
+                    }
+                }
+                if obj.get("structured_output").is_some()
+                    || obj.get("type").and_then(|v| v.as_str()) == Some("result")
+                {
+                    final_result_line = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| ProviderError::Message(format!("CLI '{cli_path}' wait error: {e}")))?;
+        let stderr_str = stderr_task.await.unwrap_or_default();
+
+        if !status.success() {
+            let code = status.code().unwrap_or(-1);
+            let detail = if !stderr_str.trim().is_empty() {
+                stderr_str.trim().to_string()
+            } else {
+                all_lines.join("\n").chars().take(500).collect()
+            };
+            return Err(ProviderError::Message(format!(
+                "CLI '{cli_path}' exited with code {code}: {detail}"
+            )));
+        }
+
+        if let Some(res_line) = final_result_line {
+            return Ok(res_line);
+        }
+        if !streamed_text.trim().is_empty() {
+            return Ok(streamed_text);
+        }
+        let joined = all_lines.join("\n");
+        if joined.trim().is_empty() {
+            return Err(ProviderError::Message(format!(
+                "CLI '{cli_path}' returned empty output. stderr: {}",
+                stderr_str.trim().chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(joined)
+    };
+
+    timeout(Duration::from_secs(timeout_secs), read_fut)
         .await
         .map_err(|_| {
             ProviderError::Message(format!("CLI '{cli_path}' timed out after {timeout_secs}s."))
         })?
-        .map_err(|e| ProviderError::Message(format!("CLI '{cli_path}' I/O error: {e}")))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else {
-            stdout.chars().take(500).collect()
-        };
-        return Err(ProviderError::Message(format!(
-            "CLI '{cli_path}' exited with code {code}: {detail}"
-        )));
-    }
-
-    if stdout.is_empty() {
-        return Err(ProviderError::Message(format!(
-            "CLI '{cli_path}' returned empty output. stderr: {}",
-            stderr.chars().take(300).collect::<String>()
-        )));
-    }
-
-    Ok(stdout)
 }
 
 pub async fn list_agy_models(cli_path: &str) -> Vec<ModelInfo> {
@@ -313,11 +429,24 @@ impl LLMProvider for ClaudeCliProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+            .await
+    }
+
+    async fn complete_raw_streaming(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        json_schema: &Value,
+        on_token: Option<StreamTokenCallback>,
+    ) -> Result<String, ProviderError> {
         let schema_str = serde_json::to_string(json_schema).unwrap_or_default();
         let mut args = vec![
             "-p".into(),
             "--output-format".into(),
-            "json".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--include-partial-messages".into(),
             "--json-schema".into(),
             schema_str,
             "--system-prompt".into(),
@@ -327,7 +456,7 @@ impl LLMProvider for ClaudeCliProvider {
             args.push("--model".into());
             args.push(self.model.clone());
         }
-        run_cli_with_stdin(&self.cli_path, &args, user_prompt, 300).await
+        run_cli_streaming(&self.cli_path, &args, user_prompt, 600, on_token).await
     }
 }
 
@@ -365,11 +494,22 @@ impl LLMProvider for AgyCliProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+            .await
+    }
+
+    async fn complete_raw_streaming(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        json_schema: &Value,
+        on_token: Option<StreamTokenCallback>,
+    ) -> Result<String, ProviderError> {
         let schema_str = serde_json::to_string(json_schema).unwrap_or_default();
         let mut args = vec![
             "-p".into(),
             "--output-format".into(),
-            "json".into(),
+            "stream-json".into(),
             "--json-schema".into(),
             schema_str,
         ];
@@ -380,6 +520,6 @@ impl LLMProvider for AgyCliProvider {
         let combined = format!(
             "SYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER TASK:\n{user_prompt}\n\nReturn ONLY a valid JSON object matching the schema."
         );
-        run_cli_with_stdin(&self.cli_path, &args, &combined, 300).await
+        run_cli_streaming(&self.cli_path, &args, &combined, 600, on_token).await
     }
 }

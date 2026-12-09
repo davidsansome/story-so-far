@@ -4,5 +4,6 @@ pub mod exporter;
 pub mod models;
 pub mod parsers;
 pub mod pipeline;
+pub mod progress;
 pub mod providers;
 pub mod server;

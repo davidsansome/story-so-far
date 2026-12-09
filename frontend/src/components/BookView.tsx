@@ -16,6 +16,7 @@ import type {
   BookSummaryResponse,
   ChapterMeta,
   EntitiesResponse,
+  GenerationProgress,
   ProviderInfo,
   StoryBeat,
 } from "../types";
@@ -52,6 +53,9 @@ export const BookView: React.FC<BookViewProps> = ({
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [switchProvider, setSwitchProvider] = useState("");
   const [switchModel, setSwitchModel] = useState("");
+  const [liveProgress, setLiveProgress] = useState<GenerationProgress | null>(null);
+  const [phaseStartedAt, setPhaseStartedAt] = useState<number>(Date.now());
+  const [tickNow, setTickNow] = useState<number>(Date.now());
   const [error, setError] = useState<string | null>(null);
 
   const loadBook = useCallback(async () => {
@@ -108,14 +112,53 @@ export const BookView: React.FC<BookViewProps> = ({
     }
   }, [book?.generated_chapters, upTo, includeMinor, categoryFilter, searchQuery, loadCompanionData]);
 
-  // Poll while generating
+  // Subscribe to live SSE progress stream while generating
   useEffect(() => {
-    if (!book?.is_running && book?.status !== "processing") return;
+    if (!book?.is_running && book?.status !== "processing") {
+      setLiveProgress(null);
+      return;
+    }
+
+    const url = `${apiBase}/api/books/${bookId}/events`;
+    const es = new EventSource(url);
+    let lastChapterSeen = -1;
+    let lastAttemptSeen = -1;
+
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as GenerationProgress;
+        setLiveProgress(data);
+        if (data.chapter_index !== lastChapterSeen || data.attempt !== lastAttemptSeen) {
+          setPhaseStartedAt(Date.now() - (data.elapsed_ms || 0));
+        }
+        if (
+          data.phase === "saving" ||
+          data.status === "completed" ||
+          data.status === "paused" ||
+          data.status === "error" ||
+          (lastChapterSeen !== -1 && data.chapter_index !== lastChapterSeen)
+        ) {
+          loadBook();
+        }
+        lastChapterSeen = data.chapter_index;
+        lastAttemptSeen = data.attempt;
+      } catch {
+        // ignore keep-alive / malformed chunks
+      }
+    };
+
+    const clockTimer = setInterval(() => setTickNow(Date.now()), 1000);
+    // Fallback poll every 5s in case SSE reconnects
     const timer = setInterval(() => {
       loadBook();
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [book?.is_running, book?.status, loadBook]);
+    }, 5000);
+
+    return () => {
+      es.close();
+      clearInterval(clockTimer);
+      clearInterval(timer);
+    };
+  }, [apiBase, bookId, book?.is_running, book?.status, loadBook]);
 
   const updateSpoilerBoundary = async (next: number) => {
     const clamped = Math.max(0, Math.min(next, book?.total_story_chapters ?? next));
@@ -207,21 +250,72 @@ export const BookView: React.FC<BookViewProps> = ({
         )}
         <div className="book-header-info">
           <h1>{book.title}</h1>
-          <div className="muted small">
-            {book.author}
-            {book.series_name ? ` · ${book.series_name}` : ""}
-            {" · "}
-            {book.generated_chapters}/{book.total_story_chapters} chapters generated
-          </div>
-          <div style={{ marginTop: "0.45rem", display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+          <div className="book-meta-row muted small">
+            <span>
+              {book.author}
+              {book.series_name ? ` · ${book.series_name}` : ""}
+              {" · "}
+              {book.generated_chapters}/{book.total_story_chapters} chapters generated
+            </span>
             <span className={`status-badge status-${book.is_running ? "processing" : book.status}`}>
               {book.is_running ? "Generating..." : book.status}
             </span>
-            <span className="small muted">
+            <span>
               {book.provider_name}
               {book.model_name ? ` (${book.model_name})` : ""}
             </span>
           </div>
+          {(book.is_running || book.status === "processing") && liveProgress && (
+            <div className="live-progress-inline">
+              <span
+                className={`pulse-dot ${
+                  liveProgress.phase === "prompt_eval"
+                    ? "eval"
+                    : liveProgress.phase === "retrying"
+                    ? "retry"
+                    : ""
+                }`}
+              />
+              <span className="live-progress-chapter">
+                Ch {liveProgress.chapter_index}/{liveProgress.total_chapters}
+                {liveProgress.chapter_title ? ` — ${liveProgress.chapter_title}` : ""}
+              </span>
+              {liveProgress.chunk_current && liveProgress.chunk_total && (
+                <span className="tag">
+                  Excerpt {liveProgress.chunk_current}/{liveProgress.chunk_total}
+                </span>
+              )}
+              {liveProgress.attempt > 1 && (
+                <span className="tag">Attempt {liveProgress.attempt}/3</span>
+              )}
+              <span className="muted">·</span>
+              <span className="muted">{liveProgress.milestone}</span>
+              {liveProgress.tokens_received > 0 && (
+                <>
+                  <span className="muted">·</span>
+                  <span className="live-progress-num">
+                    <strong>{liveProgress.tokens_received.toLocaleString()}</strong> tok
+                  </span>
+                </>
+              )}
+              {liveProgress.tokens_per_sec > 0 && (
+                <>
+                  <span className="muted">·</span>
+                  <span className="live-progress-num">{liveProgress.tokens_per_sec.toFixed(1)} tok/s</span>
+                </>
+              )}
+              <span className="muted">·</span>
+              <span className="live-progress-num">
+                {(() => {
+                  const ms = Math.max(liveProgress.elapsed_ms, tickNow - phaseStartedAt);
+                  return `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
+                })()}
+              </span>
+              {liveProgress.last_error && (
+                <span style={{ color: "var(--danger)" }}>({liveProgress.last_error})</span>
+              )}
+            </div>
+          )}
           {book.last_error && <div className="error-text">{book.last_error}</div>}
           {error && <div className="error-text">{error}</div>}
         </div>

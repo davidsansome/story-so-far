@@ -620,3 +620,43 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.88rem;
 }
+
+/* Compact single-line SSE Generation Progress inside Book Header */
+.book-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.live-progress-inline {
+  margin-top: 0.4rem;
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  line-height: 1.35;
+}
+.live-progress-chapter {
+  font-weight: 600;
+  color: var(--text);
+}
+.live-progress-num {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+  animation: pulse-ring 1.6s ease-in-out infinite;
+}
+.pulse-dot.eval { background: var(--warn); }
+.pulse-dot.retry { background: var(--danger); }
+
+@keyframes pulse-ring {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}

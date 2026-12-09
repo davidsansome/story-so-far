@@ -9,15 +9,19 @@ use crate::providers::detect_providers;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures_util::stream::Stream;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
@@ -162,6 +166,7 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/books/{book_id}", get(get_book).delete(delete_book))
         .route("/api/books/{book_id}/generate", post(start_generation))
         .route("/api/books/{book_id}/pause", post(pause_generation))
+        .route("/api/books/{book_id}/events", get(book_progress_events))
         .route("/api/books/{book_id}/progress", put(set_progress))
         .route("/api/books/{book_id}/summary", get(get_summary))
         .route("/api/books/{book_id}/entities", get(list_entities))
@@ -593,6 +598,42 @@ async fn pause_generation(
     }
     let paused = state.manager.pause(&book_id);
     Ok(Json(json!({ "pause_requested": paused })))
+}
+
+async fn book_progress_events(
+    State(state): State<AppState>,
+    Path(book_id): Path<String>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let hub = state.manager.progress_hub();
+    let (initial, rx) = hub.subscribe(&book_id);
+
+    let stream = futures_util::stream::unfold(
+        (initial, rx),
+        |(mut initial_opt, mut rx)| async move {
+            if let Some(first) = initial_opt.take() {
+                if let Ok(data) = serde_json::to_string(&first) {
+                    return Some((Ok(Event::default().data(data)), (None, rx)));
+                }
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Ok(data) = serde_json::to_string(&ev) {
+                            return Some((Ok(Event::default().data(data)), (None, rx)));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .text("keep-alive"),
+    )
 }
 
 #[derive(Debug, Deserialize)]

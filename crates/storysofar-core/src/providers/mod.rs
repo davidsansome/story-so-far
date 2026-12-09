@@ -3,6 +3,7 @@ pub mod ollama;
 
 use crate::config::AppConfig;
 use crate::models::{ModelInfo, ProviderInfo};
+use crate::progress::{StreamChunk, StreamTokenCallback};
 use async_trait::async_trait;
 use regex::Regex;
 use schemars::JsonSchema;
@@ -92,6 +93,22 @@ pub trait LLMProvider: Send + Sync {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError>;
+
+    async fn complete_raw_streaming(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        json_schema: &Value,
+        on_token: Option<StreamTokenCallback>,
+    ) -> Result<String, ProviderError> {
+        let out = self
+            .complete_raw(system_prompt, user_prompt, json_schema)
+            .await?;
+        if let Some(cb) = on_token {
+            cb(StreamChunk::Content(&out, ((out.len().max(1) + 3) / 4) as u64));
+        }
+        Ok(out)
+    }
 }
 
 pub async fn generate_structured<T: DeserializeOwned + JsonSchema>(
@@ -99,6 +116,20 @@ pub async fn generate_structured<T: DeserializeOwned + JsonSchema>(
     system_prompt: &str,
     user_prompt: &str,
     max_retries: usize,
+) -> Result<T, ProviderError> {
+    generate_structured_streaming(provider, system_prompt, user_prompt, max_retries, None, None)
+        .await
+}
+
+pub type AttemptCallback = Arc<dyn Fn(usize, Option<&str>) + Send + Sync>;
+
+pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
+    provider: &dyn LLMProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_retries: usize,
+    on_token: Option<StreamTokenCallback>,
+    on_attempt: Option<AttemptCallback>,
 ) -> Result<T, ProviderError> {
     let schema_obj = schemars::schema_for!(T);
     let schema_val = serde_json::to_value(&schema_obj)
@@ -108,8 +139,18 @@ pub async fn generate_structured<T: DeserializeOwned + JsonSchema>(
     let mut last_err = String::new();
 
     for attempt in 0..=max_retries {
+        if let Some(ref cb) = on_attempt {
+            cb(
+                attempt + 1,
+                if attempt > 0 {
+                    Some(last_err.as_str())
+                } else {
+                    None
+                },
+            );
+        }
         match provider
-            .complete_raw(system_prompt, &current_prompt, &schema_val)
+            .complete_raw_streaming(system_prompt, &current_prompt, &schema_val, on_token.clone())
             .await
         {
             Ok(raw) => match extract_json_object(&raw) {

@@ -1,6 +1,8 @@
 use crate::config::AppConfig;
+use crate::progress::{StreamChunk, StreamTokenCallback};
 use crate::providers::{LLMProvider, ProviderError};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use ollama_rs::Ollama;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -16,7 +18,7 @@ pub struct OllamaProvider {
 impl OllamaProvider {
     pub fn new(config: &AppConfig, model: Option<String>) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
+            .timeout(Duration::from_secs(600))
             .build()
             .unwrap_or_default();
         Self {
@@ -48,10 +50,21 @@ impl LLMProvider for OllamaProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+            .await
+    }
+
+    async fn complete_raw_streaming(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        json_schema: &Value,
+        on_token: Option<StreamTokenCallback>,
+    ) -> Result<String, ProviderError> {
         let url = format!("{}/api/chat", self.base_url);
         let payload = json!({
             "model": self.model,
-            "stream": false,
+            "stream": true,
             "format": json_schema,
             "options": { "temperature": 0.2 },
             "messages": [
@@ -74,8 +87,8 @@ impl LLMProvider for OllamaProvider {
             })?;
 
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
             return Err(ProviderError::Message(format!(
                 "Ollama returned HTTP {}: {}",
                 status.as_u16(),
@@ -83,23 +96,78 @@ impl LLMProvider for OllamaProvider {
             )));
         }
 
-        let body: Value = serde_json::from_str(&text)
-            .map_err(|e| ProviderError::Message(format!("Invalid Ollama JSON response: {e}")))?;
-        let content = body
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .trim();
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut full_content = String::new();
 
-        if content.is_empty() {
-            return Err(ProviderError::Message(format!(
-                "Ollama returned empty content: {}",
-                &text[..text.len().min(300)]
-            )));
+        while let Some(chunk_res) = stream.next().await {
+            let bytes = chunk_res
+                .map_err(|e| ProviderError::Message(format!("Ollama stream error: {e}")))?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim().to_string();
+                line_buf.drain(..=nl);
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(obj) = serde_json::from_str::<Value>(&line) {
+                    if let Some(err) = obj.get("error").and_then(|v| v.as_str()) {
+                        return Err(ProviderError::Message(format!("Ollama error: {err}")));
+                    }
+                    if let Some(thinking) = obj
+                        .get("message")
+                        .and_then(|m| m.get("thinking"))
+                        .and_then(|c| c.as_str())
+                    {
+                        if !thinking.is_empty() {
+                            if let Some(ref cb) = on_token {
+                                cb(StreamChunk::Thinking(thinking, 1));
+                            }
+                        }
+                    }
+                    if let Some(delta) = obj
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                    {
+                        if !delta.is_empty() {
+                            full_content.push_str(delta);
+                            if let Some(ref cb) = on_token {
+                                cb(StreamChunk::Content(delta, 1));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        Ok(content.to_string())
+        // Flush any trailing line without newline
+        let rem = line_buf.trim();
+        if !rem.is_empty() {
+            if let Ok(obj) = serde_json::from_str::<Value>(rem) {
+                if let Some(delta) = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                {
+                    if !delta.is_empty() {
+                        full_content.push_str(delta);
+                        if let Some(ref cb) = on_token {
+                            cb(StreamChunk::Content(delta, 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let trimmed = full_content.trim();
+        if trimmed.is_empty() {
+            return Err(ProviderError::Message(
+                "Ollama returned empty streamed content.".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
     }
 }
 

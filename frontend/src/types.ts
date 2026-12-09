@@ -128,3 +128,23 @@ export interface AppSettings {
   api_token: string;
   close_to_tray: boolean;
 }
+
+export interface GenerationProgress {
+  book_id: string;
+  status: string;
+  chapter_index: number;
+  total_chapters: number;
+  chapter_title: string;
+  provider: string;
+  model: string;
+  phase: string;
+  milestone: string;
+  chunk_current: number | null;
+  chunk_total: number | null;
+  attempt: number;
+  tokens_received: number;
+  chars_received: number;
+  tokens_per_sec: number;
+  elapsed_ms: number;
+  last_error: string | null;
+}

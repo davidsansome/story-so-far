@@ -4,13 +4,19 @@ use crate::models::{
     ChapterDeltaOutput, ChunkNotesOutput, EntityEventInput, EntitySnapshotInput,
     EntitySnapshotView, StoryBeat, SEED_CATEGORIES,
 };
-use crate::providers::{create_provider, generate_structured, LLMProvider};
+use crate::progress::{
+    GenerationProgress, ProgressHub, StreamChunk, StreamMilestoneTracker, StreamTokenCallback,
+};
+use crate::providers::{
+    create_provider, generate_structured_streaming, AttemptCallback, LLMProvider,
+};
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::error;
 use uuid::Uuid;
@@ -264,11 +270,140 @@ pub fn strip_entity_tags(text: &str) -> String {
     .into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_stream_callbacks(
+    hub: Option<&ProgressHub>,
+    book_id: &str,
+    chapter_index: i64,
+    total_chapters: i64,
+    chapter_title: &str,
+    provider_name: &str,
+    model_name: &str,
+    chunk_info: Option<(usize, usize)>,
+    is_chunk_pass: bool,
+) -> (Option<StreamTokenCallback>, Option<AttemptCallback>) {
+    let Some(hub) = hub.cloned() else {
+        return (None, None);
+    };
+
+    let tracker = Arc::new(Mutex::new(StreamMilestoneTracker::new(is_chunk_pass)));
+    let last_emit = Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), String::new())));
+    let current_attempt = Arc::new(Mutex::new(1usize));
+
+    let bid = book_id.to_string();
+    let title = chapter_title.to_string();
+    let pname = provider_name.to_string();
+    let mname = model_name.to_string();
+
+    let hub_tok = hub.clone();
+    let tracker_tok = tracker.clone();
+    let last_emit_tok = last_emit.clone();
+    let attempt_tok = current_attempt.clone();
+    let bid_tok = bid.clone();
+    let title_tok = title.clone();
+    let pname_tok = pname.clone();
+    let mname_tok = mname.clone();
+
+    let on_token: StreamTokenCallback = Arc::new(move |chunk: StreamChunk<'_>| {
+        let (phase, milestone, tokens, chars, tps, elapsed_ms) = {
+            let mut tr = tracker_tok.lock().unwrap();
+            tr.push(chunk)
+        };
+        let should_emit = {
+            let mut le = last_emit_tok.lock().unwrap();
+            if le.1 != milestone || le.0.elapsed() >= Duration::from_millis(120) {
+                le.0 = Instant::now();
+                le.1 = milestone.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            let attempt = *attempt_tok.lock().unwrap();
+            hub_tok.publish(GenerationProgress {
+                book_id: bid_tok.clone(),
+                status: "processing".into(),
+                chapter_index,
+                total_chapters,
+                chapter_title: title_tok.clone(),
+                provider: pname_tok.clone(),
+                model: mname_tok.clone(),
+                phase,
+                milestone,
+                chunk_current: chunk_info.map(|c| c.0),
+                chunk_total: chunk_info.map(|c| c.1),
+                attempt,
+                tokens_received: tokens,
+                chars_received: chars,
+                tokens_per_sec: tps,
+                elapsed_ms,
+                last_error: None,
+            });
+        }
+    });
+
+    let on_attempt: AttemptCallback = Arc::new(move |attempt: usize, retry_err: Option<&str>| {
+        *current_attempt.lock().unwrap() = attempt;
+        {
+            let mut tr = tracker.lock().unwrap();
+            *tr = StreamMilestoneTracker::new(is_chunk_pass);
+        }
+        {
+            let mut le = last_emit.lock().unwrap();
+            le.1.clear();
+        }
+        let (phase, milestone) = if attempt > 1 {
+            (
+                "retrying".to_string(),
+                format!("Retrying schema validation (attempt {attempt}/3)..."),
+            )
+        } else if let Some((ci, ct)) = chunk_info {
+            (
+                "prompt_eval".to_string(),
+                format!("Reading excerpt {ci}/{ct} (waiting for first token)..."),
+            )
+        } else {
+            (
+                "prompt_eval".to_string(),
+                "Evaluating chapter prompt (waiting for first token)...".to_string(),
+            )
+        };
+
+        hub.publish(GenerationProgress {
+            book_id: bid.clone(),
+            status: "processing".into(),
+            chapter_index,
+            total_chapters,
+            chapter_title: title.clone(),
+            provider: pname.clone(),
+            model: mname.clone(),
+            phase,
+            milestone,
+            chunk_current: chunk_info.map(|c| c.0),
+            chunk_total: chunk_info.map(|c| c.1),
+            attempt,
+            tokens_received: 0,
+            chars_received: 0,
+            tokens_per_sec: 0.0,
+            elapsed_ms: 0,
+            last_error: retry_err.map(str::to_string),
+        });
+    });
+
+    (Some(on_token), Some(on_attempt))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare_chapter_material(
     provider: &dyn LLMProvider,
+    book_id: &str,
     book_title: &str,
+    chapter_index: i64,
+    total_chapters: i64,
     chapter_title: &str,
     chapter_text: &str,
+    hub: Option<&ProgressHub>,
 ) -> Result<(String, bool)> {
     let limit = provider.chunk_char_limit().max(4000);
     if chapter_text.chars().count() <= limit {
@@ -284,10 +419,27 @@ async fn prepare_chapter_material(
             "Book: {book_title}\nChapter: {chapter_title} (Excerpt {} of {total_chunks})\n\nEXCERPT TEXT:\n{chunk}",
             idx + 1
         );
-        let notes: ChunkNotesOutput =
-            generate_structured(provider, CHUNK_SYSTEM_PROMPT, &prompt, 2)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
+        let (on_token, on_attempt) = make_stream_callbacks(
+            hub,
+            book_id,
+            chapter_index,
+            total_chapters,
+            chapter_title,
+            provider.name(),
+            provider.model(),
+            Some((idx + 1, total_chunks)),
+            true,
+        );
+        let notes: ChunkNotesOutput = generate_structured_streaming(
+            provider,
+            CHUNK_SYSTEM_PROMPT,
+            &prompt,
+            2,
+            on_token,
+            on_attempt,
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
 
         let mut lines = vec![format!("### Excerpt {}/{total_chunks}", idx + 1)];
         if !notes.events.is_empty() {
@@ -324,11 +476,22 @@ pub async fn process_book(
     provider: Arc<dyn LLMProvider>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<()> {
+    process_book_with_progress(db, book_id, provider, cancel_flag, None).await
+}
+
+pub async fn process_book_with_progress(
+    db: &Database,
+    book_id: &str,
+    provider: Arc<dyn LLMProvider>,
+    cancel_flag: Arc<AtomicBool>,
+    progress_hub: Option<ProgressHub>,
+) -> Result<()> {
     let book = db
         .get_book(book_id)?
         .ok_or_else(|| anyhow!("Book not found: {book_id}"))?;
 
     let chapters = db.get_story_chapters(book_id)?;
+    let total_chapters = chapters.len() as i64;
     if chapters.is_empty() {
         db.update_book_status(book_id, "error", Some("No readable story chapters found."), None, None)?;
         return Ok(());
@@ -346,6 +509,8 @@ pub async fn process_book(
     let ch0_snap = db.get_chapter_snapshot(book_id, 0)?;
     let prior_series_summary = ch0_snap.and_then(|s| s.prior_series_summary);
     let sys_prompt = system_prompt();
+    let mut last_chapter_idx = latest_done;
+    let mut last_chapter_title = String::new();
 
     let run_result: Result<()> = async {
         for ch in chapters {
@@ -353,8 +518,32 @@ pub async fn process_book(
             if story_idx <= latest_done {
                 continue;
             }
+            last_chapter_idx = story_idx;
+            last_chapter_title = ch.title.clone();
+
             if cancel_flag.load(Ordering::Relaxed) {
                 db.update_book_status(book_id, "paused", None, None, None)?;
+                if let Some(ref hub) = progress_hub {
+                    hub.publish(GenerationProgress {
+                        book_id: book_id.to_string(),
+                        status: "paused".into(),
+                        chapter_index: story_idx,
+                        total_chapters,
+                        chapter_title: ch.title.clone(),
+                        provider: provider.name().into(),
+                        model: provider.model().into(),
+                        phase: "paused".into(),
+                        milestone: "Generation paused.".into(),
+                        chunk_current: None,
+                        chunk_total: None,
+                        attempt: 1,
+                        tokens_received: 0,
+                        chars_received: 0,
+                        tokens_per_sec: 0.0,
+                        elapsed_ms: 0,
+                        last_error: None,
+                    });
+                }
                 return Ok(());
             }
 
@@ -387,9 +576,17 @@ pub async fn process_book(
                 .map(|e| (e.canonical_name.trim().to_lowercase(), e.entity_id.clone()))
                 .collect();
 
-            let (material, was_chunked) =
-                prepare_chapter_material(provider.as_ref(), &book.title, &ch.title, &ch.text)
-                    .await?;
+            let (material, was_chunked) = prepare_chapter_material(
+                provider.as_ref(),
+                book_id,
+                &book.title,
+                story_idx,
+                total_chapters,
+                &ch.title,
+                &ch.text,
+                progress_hub.as_ref(),
+            )
+            .await?;
             let material_label = if was_chunked {
                 "CHAPTER CHRONOLOGICAL NOTES (condensed from long chapter)"
             } else {
@@ -421,10 +618,50 @@ pub async fn process_book(
                 format_entity_registry(&existing_entities, &chapter_search_text)
             );
 
-            let delta: ChapterDeltaOutput =
-                generate_structured(provider.as_ref(), &sys_prompt, &user_prompt, 2)
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
+            let (on_token, on_attempt) = make_stream_callbacks(
+                progress_hub.as_ref(),
+                book_id,
+                story_idx,
+                total_chapters,
+                &ch.title,
+                provider.name(),
+                provider.model(),
+                None,
+                false,
+            );
+
+            let delta: ChapterDeltaOutput = generate_structured_streaming(
+                provider.as_ref(),
+                &sys_prompt,
+                &user_prompt,
+                2,
+                on_token,
+                on_attempt,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+
+            if let Some(ref hub) = progress_hub {
+                hub.publish(GenerationProgress {
+                    book_id: book_id.to_string(),
+                    status: "processing".into(),
+                    chapter_index: story_idx,
+                    total_chapters,
+                    chapter_title: ch.title.clone(),
+                    provider: provider.name().into(),
+                    model: provider.model().into(),
+                    phase: "saving".into(),
+                    milestone: format!("Saving Chapter {story_idx} snapshot..."),
+                    chunk_current: None,
+                    chunk_total: None,
+                    attempt: 1,
+                    tokens_received: 0,
+                    chars_received: 0,
+                    tokens_per_sec: 0.0,
+                    elapsed_ms: 0,
+                    last_error: None,
+                });
+            }
 
             let mut entity_rows: Vec<EntitySnapshotInput> = Vec::new();
             let mut event_rows: Vec<EntityEventInput> = Vec::new();
@@ -611,6 +848,27 @@ pub async fn process_book(
         }
 
         db.update_book_status(book_id, "completed", None, None, None)?;
+        if let Some(ref hub) = progress_hub {
+            hub.publish(GenerationProgress {
+                book_id: book_id.to_string(),
+                status: "completed".into(),
+                chapter_index: total_chapters,
+                total_chapters,
+                chapter_title: last_chapter_title.clone(),
+                provider: provider.name().into(),
+                model: provider.model().into(),
+                phase: "completed".into(),
+                milestone: "All chapters generated!".into(),
+                chunk_current: None,
+                chunk_total: None,
+                attempt: 1,
+                tokens_received: 0,
+                chars_received: 0,
+                tokens_per_sec: 0.0,
+                elapsed_ms: 0,
+                last_error: None,
+            });
+        }
         Ok(())
     }
     .await;
@@ -619,6 +877,27 @@ pub async fn process_book(
         error!("Generation failed for book {book_id}: {err:?}");
         let msg = err.to_string();
         let _ = db.update_book_status(book_id, "error", Some(&msg), None, None);
+        if let Some(ref hub) = progress_hub {
+            hub.publish(GenerationProgress {
+                book_id: book_id.to_string(),
+                status: "error".into(),
+                chapter_index: last_chapter_idx,
+                total_chapters,
+                chapter_title: last_chapter_title,
+                provider: provider.name().into(),
+                model: provider.model().into(),
+                phase: "error".into(),
+                milestone: "Generation failed".into(),
+                chunk_current: None,
+                chunk_total: None,
+                attempt: 1,
+                tokens_received: 0,
+                chars_received: 0,
+                tokens_per_sec: 0.0,
+                elapsed_ms: 0,
+                last_error: Some(msg),
+            });
+        }
     }
 
     Ok(())
@@ -633,6 +912,7 @@ struct RunningJob {
 pub struct BookGenerationManager {
     db: Database,
     jobs: Arc<Mutex<HashMap<String, RunningJob>>>,
+    hub: ProgressHub,
 }
 
 impl BookGenerationManager {
@@ -640,7 +920,12 @@ impl BookGenerationManager {
         Self {
             db,
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            hub: ProgressHub::new(),
         }
+    }
+
+    pub fn progress_hub(&self) -> ProgressHub {
+        self.hub.clone()
     }
 
     pub fn is_running(&self, book_id: &str) -> bool {
@@ -682,9 +967,10 @@ impl BookGenerationManager {
         let db = self.db.clone();
         let bid = book_id.to_string();
         let jobs_ref = self.jobs.clone();
+        let hub = self.hub.clone();
 
         let handle = tokio::spawn(async move {
-            let _ = process_book(&db, &bid, provider, cancel_clone).await;
+            let _ = process_book_with_progress(&db, &bid, provider, cancel_clone, Some(hub)).await;
             if let Ok(mut map) = jobs_ref.lock() {
                 map.remove(&bid);
             }
