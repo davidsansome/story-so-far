@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import {
+  confirm as confirmDialog,
+  save as saveFileDialog,
+} from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   BookOpen,
@@ -60,6 +63,7 @@ export const BookView: React.FC<BookViewProps> = ({
   const [exportingFormat, setExportingFormat] = useState<"json" | "sqlite" | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [pausing, setPausing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadBook = useCallback(async () => {
@@ -197,10 +201,27 @@ export const BookView: React.FC<BookViewProps> = ({
   };
 
   const handleDelete = async () => {
-    if (!book) return;
-    if (!window.confirm(`Delete "${book.title}" and all generated snapshots?`)) return;
-    await api.deleteBook(bookId);
-    onDeleted();
+    if (!book || deleting) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      const msg = `Delete "${book.title}" and all generated snapshots?`;
+      const confirmed = isTauri()
+        ? await confirmDialog(msg, {
+            title: "Delete Book",
+            kind: "warning",
+            okLabel: "Delete",
+            cancelLabel: "Cancel",
+          })
+        : window.confirm(msg);
+      if (!confirmed) return;
+      await api.deleteBook(bookId);
+      onDeleted();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const handleExport = async (fmt: "json" | "sqlite") => {
@@ -384,7 +405,14 @@ export const BookView: React.FC<BookViewProps> = ({
               <Play size={15} /> {book.generated_chapters > 0 ? "Resume" : "Generate"}
             </button>
           ) : null}
-          <button type="button" className="btn btn-danger-ghost" onClick={handleDelete}>
+          <button
+            type="button"
+            className="btn btn-danger-ghost"
+            onClick={handleDelete}
+            disabled={deleting}
+            title="Delete book"
+            aria-label="Delete book"
+          >
             <Trash2 size={15} />
           </button>
         </div>
