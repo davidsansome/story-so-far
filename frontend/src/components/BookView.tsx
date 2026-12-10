@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   BookOpen,
@@ -10,7 +11,7 @@ import {
   Shield,
   Trash2,
 } from "lucide-react";
-import { api, resolveAssetUrl } from "../api";
+import { api, isTauri, resolveAssetUrl } from "../api";
 import type {
   Book,
   BookSummaryResponse,
@@ -56,6 +57,9 @@ export const BookView: React.FC<BookViewProps> = ({
   const [liveProgress, setLiveProgress] = useState<GenerationProgress | null>(null);
   const [phaseStartedAt, setPhaseStartedAt] = useState<number>(Date.now());
   const [tickNow, setTickNow] = useState<number>(Date.now());
+  const [exportingFormat, setExportingFormat] = useState<"json" | "sqlite" | null>(null);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [pausing, setPausing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadBook = useCallback(async () => {
@@ -181,11 +185,14 @@ export const BookView: React.FC<BookViewProps> = ({
   };
 
   const handlePause = async () => {
+    setPausing(true);
     try {
       await api.pauseGeneration(bookId);
       await loadBook();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPausing(false);
     }
   };
 
@@ -197,8 +204,46 @@ export const BookView: React.FC<BookViewProps> = ({
   };
 
   const handleExport = async (fmt: "json" | "sqlite") => {
-    const url = await api.getExportUrl(bookId, fmt);
-    window.open(url, "_blank");
+    setError(null);
+    setExportMessage(null);
+    try {
+      if (isTauri()) {
+        const slug =
+          (book?.title ?? bookId)
+            .replace(/[^a-zA-Z0-9_-]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .slice(0, 50) || bookId;
+        const ext = fmt === "sqlite" ? "sqlite" : "json";
+        const dest = await saveFileDialog({
+          title:
+            fmt === "sqlite"
+              ? "Export StorySoFar SQLite Sidecar"
+              : "Export StorySoFar JSON Sidecar",
+          defaultPath: `${slug}.storysofar.${ext}`,
+          filters: [
+            fmt === "sqlite"
+              ? { name: "StorySoFar SQLite Sidecar", extensions: ["sqlite"] }
+              : { name: "StorySoFar JSON Sidecar", extensions: ["json"] },
+          ],
+        });
+        if (!dest) return;
+        setExportingFormat(fmt);
+        const savedPath = await api.exportBookSidecar(bookId, fmt, dest);
+        setExportMessage(`Exported to ${savedPath}`);
+      } else {
+        const url = await api.getExportUrl(bookId, fmt);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   if (!book) {
@@ -322,8 +367,13 @@ export const BookView: React.FC<BookViewProps> = ({
 
         <div className="book-header-actions">
           {book.is_running ? (
-            <button type="button" className="btn btn-secondary" onClick={handlePause}>
-              <Pause size={15} /> Pause
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={pausing}
+              onClick={handlePause}
+            >
+              <Pause size={15} /> {pausing ? "Pausing..." : "Pause"}
             </button>
           ) : book.generated_chapters < book.total_story_chapters ? (
             <button
@@ -599,14 +649,29 @@ export const BookView: React.FC<BookViewProps> = ({
             <div className="card-header-row">
               <h2>Generation Provider &amp; Sidecar Export</h2>
               <div style={{ display: "flex", gap: "0.45rem" }}>
-                <button type="button" className="btn btn-secondary" onClick={() => handleExport("sqlite")}>
-                  <Download size={14} /> Export SQLite
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExport("sqlite")}
+                >
+                  <Download size={14} /> {exportingFormat === "sqlite" ? "Exporting..." : "Export SQLite"}
                 </button>
-                <button type="button" className="btn btn-secondary" onClick={() => handleExport("json")}>
-                  <Download size={14} /> Export JSON
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExport("json")}
+                >
+                  <Download size={14} /> {exportingFormat === "json" ? "Exporting..." : "Export JSON"}
                 </button>
               </div>
             </div>
+            {exportMessage && (
+              <p className="small muted" style={{ marginBottom: "0.75rem" }}>
+                {exportMessage}
+              </p>
+            )}
 
             <div className="form-row" style={{ alignItems: "end" }}>
               <div className="form-group" style={{ marginBottom: 0 }}>

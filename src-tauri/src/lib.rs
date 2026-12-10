@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use storysofar_core::config::AppConfig;
+use storysofar_core::exporter::{export_sidecar_json, export_sidecar_sqlite};
 use storysofar_core::server::{build_router, AppState};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,6 +26,28 @@ fn open_data_dir(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Resul
     app.opener()
         .open_path(dir.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn export_book_sidecar(
+    state: State<'_, DesktopState>,
+    book_id: String,
+    format: String,
+    output_path: String,
+) -> Result<String, String> {
+    if format != "sqlite" && format != "json" {
+        return Err("format must be 'json' or 'sqlite'".to_string());
+    }
+    let db = state.app_state.db.clone();
+    let path = PathBuf::from(output_path);
+    let written = tauri::async_runtime::spawn_blocking(move || match format.as_str() {
+        "sqlite" => export_sidecar_sqlite(&db, &book_id, &path).map_err(|e| e.to_string()),
+        "json" => export_sidecar_json(&db, &book_id, &path).map_err(|e| e.to_string()),
+        _ => Err("format must be 'json' or 'sqlite'".to_string()),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(written.to_string_lossy().to_string())
 }
 
 fn find_static_dir() -> Option<PathBuf> {
@@ -66,7 +89,11 @@ pub fn run() {
             api_base_url,
             app_state: app_state.clone(),
         })
-        .invoke_handler(tauri::generate_handler![get_api_base_url, open_data_dir])
+        .invoke_handler(tauri::generate_handler![
+            get_api_base_url,
+            open_data_dir,
+            export_book_sidecar
+        ])
         .setup(move |app| {
             // Bind the embedded Axum server synchronously so it is ready before the WebView fetches /api/books
             let addr_str = format!("{bind_host}:{bind_port}");

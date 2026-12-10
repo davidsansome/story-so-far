@@ -144,4 +144,7 @@ export const api = {
     const base = await getApiBase();
     return `${base}/api/books/${bookId}/export?format=${format}`;
   },
+
+  exportBookSidecar: (bookId: string, format: "json" | "sqlite", outputPath: string) =>
+    invoke<string>("export_book_sidecar", { bookId, format, outputPath }),
 };
