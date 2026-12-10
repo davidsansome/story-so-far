@@ -1,3 +1,5 @@
+mod window_state;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use storysofar_core::config::AppConfig;
@@ -8,6 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use tracing::{error, info};
+use window_state::{window_state_path, WindowSizeTracker};
 
 struct DesktopState {
     api_base_url: String,
@@ -81,6 +84,7 @@ pub fn run() {
 
     let server_state = app_state.clone();
     let static_dir = find_static_dir();
+    let window_size_tracker = WindowSizeTracker::new(window_state_path());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -89,6 +93,7 @@ pub fn run() {
             api_base_url,
             app_state: app_state.clone(),
         })
+        .manage(window_size_tracker)
         .invoke_handler(tauri::generate_handler![
             get_api_base_url,
             open_data_dir,
@@ -160,6 +165,11 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        let tracker = app.state::<WindowSizeTracker>();
+                        if let Some(win) = app.get_webview_window("main") {
+                            tracker.record_from_webview_window(&win);
+                        }
+                        tracker.save();
                         app.exit(0);
                     }
                     _ => {}
@@ -181,15 +191,38 @@ pub fn run() {
                 .build(app)?;
             app.manage(tray);
 
+            if let Some(win) = app.get_webview_window("main") {
+                app.state::<WindowSizeTracker>().restore_window(&win);
+                let _ = win.show();
+            }
+
             Ok(())
         })
         .on_window_event(move |window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let close_to_tray = app_state.config_snapshot().close_to_tray;
-                if close_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Resized(size) => {
+                    let tracker = window.app_handle().state::<WindowSizeTracker>();
+                    tracker.record_resize(window, *size);
                 }
+                WindowEvent::CloseRequested { api, .. } => {
+                    let tracker = window.app_handle().state::<WindowSizeTracker>();
+                    tracker.record_from_window(window);
+                    tracker.save();
+
+                    let close_to_tray = app_state.config_snapshot().close_to_tray;
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    let tracker = window.app_handle().state::<WindowSizeTracker>();
+                    tracker.save();
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())
