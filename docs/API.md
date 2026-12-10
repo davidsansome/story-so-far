@@ -203,6 +203,33 @@ Identifies which book on the server corresponds to the book currently open in KO
 ### `GET /api/sync/books`
 Returns a lightweight catalog of all books on the server for manual linking in KOReader.
 
+### `POST /api/sync/upload`
+Uploads a new ebook file (`.epub`, `.kfx`, or `.kfx-zip`) directly from KOReader (`multipart/form-data`):
+- `file` *(required)*: Ebook file
+- `provider_name` *(optional)*: AI provider ID; defaults to the most recently used available provider or the first available detected provider
+- `model_name` *(optional)*: Model name; defaults to the resolved provider's default model
+- `auto_start` *(default: `true`)*: Immediately start background summary generation
+
+Deduplicates against existing books by `partial_md5` (before parsing) and by ASIN/ISBN or normalized title + author (after parsing). If the book already exists, returns `"already_existed": true` with the existing book metadata without creating a duplicate.
+
+**Response `200 OK`:**
+```json
+{
+  "book": {
+    "id": "bk_2e80faf618",
+    "title": "Children of Time",
+    "author": "Adrian Tchaikovsky",
+    "generated_chapters": 0,
+    "total_story_chapters": 68,
+    "status": "pending",
+    "updated_at": "2026-12-09T09:10:00+00:00",
+    "etag": "\"bk_2e80faf618-0-2026-12-09T09:10:00+00:00\"",
+    "is_running": true
+  },
+  "already_existed": false
+}
+```
+
 ### `GET /api/sync/books/{book_id}/status`
 Lightweight metadata check returning `generated_chapters`, `total_story_chapters`, `status`, `updated_at`, and `etag`.
 

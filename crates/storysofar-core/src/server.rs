@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::exporter::{export_sidecar_json, export_sidecar_sqlite};
-use crate::models::{BookRow, ProviderInfo, StoryBeat, APP_VERSION};
+use crate::models::{BookRow, ParsedBook, ProviderInfo, StoryBeat, APP_VERSION};
 use crate::parsers::hashing::koreader_partial_md5;
 use crate::parsers::{parse_ebook, ParseError};
 use crate::pipeline::BookGenerationManager;
@@ -201,6 +201,7 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/sync/ping", get(sync_ping))
         .route("/api/sync/books", get(sync_list_books))
         .route("/api/sync/match", post(sync_match))
+        .route("/api/sync/upload", post(sync_upload_book))
         .route("/api/sync/books/{book_id}/status", get(sync_book_status))
         .route(
             "/api/sync/books/{book_id}/sidecar",
@@ -339,11 +340,29 @@ async fn list_books(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     Ok(Json(json!({ "books": books })))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ingest_ebook_file(
-    state: &AppState,
+fn parse_uploaded_ebook(
     dest: &std::path::Path,
     original_filename: &str,
+) -> Result<ParsedBook, ApiError> {
+    match parse_ebook(dest, Some(original_filename)) {
+        Ok(p) => Ok(p),
+        Err(ParseError::KfxDrm(msg)) => {
+            let _ = std::fs::remove_file(dest);
+            Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(dest);
+            Err(ApiError::bad_request(err.to_string()))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_parsed_book(
+    state: &AppState,
+    parsed: &ParsedBook,
+    original_filename: &str,
+    file_hash: Option<&str>,
     provider_name: &str,
     model_name: &str,
     previous_book_id: Option<&str>,
@@ -351,18 +370,6 @@ fn ingest_ebook_file(
     auto_start: bool,
 ) -> Result<BookRow, ApiError> {
     let cfg = state.config_snapshot();
-    let parsed = match parse_ebook(dest, Some(original_filename)) {
-        Ok(p) => p,
-        Err(ParseError::KfxDrm(msg)) => {
-            let _ = std::fs::remove_file(dest);
-            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(dest);
-            return Err(ApiError::bad_request(err.to_string()));
-        }
-    };
-
     let mut cover_rel: Option<String> = None;
     if let Some(ref bytes) = parsed.cover_bytes {
         let ext = parsed.cover_ext.as_deref().unwrap_or(".jpg");
@@ -383,17 +390,16 @@ fn ingest_ebook_file(
     }
 
     let ser_override = series_name.map(str::trim).filter(|s| !s.is_empty());
-    let file_hash = koreader_partial_md5(dest).ok();
 
     let book_id = state.db.create_book(
-        &parsed,
+        parsed,
         original_filename,
         provider_name,
         model_name,
         cover_rel.as_deref(),
         prev_id,
         ser_override,
-        file_hash.as_deref(),
+        file_hash,
     )?;
 
     if auto_start {
@@ -408,6 +414,60 @@ fn ingest_ebook_file(
         .ok_or_else(|| ApiError::internal("Failed to load newly created book"))?;
     book.is_running = state.manager.is_running(&book_id);
     Ok(book)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_ebook_file(
+    state: &AppState,
+    dest: &std::path::Path,
+    original_filename: &str,
+    provider_name: &str,
+    model_name: &str,
+    previous_book_id: Option<&str>,
+    series_name: Option<&str>,
+    auto_start: bool,
+) -> Result<BookRow, ApiError> {
+    let file_hash = koreader_partial_md5(dest).ok();
+    let parsed = parse_uploaded_ebook(dest, original_filename)?;
+    ingest_parsed_book(
+        state,
+        &parsed,
+        original_filename,
+        file_hash.as_deref(),
+        provider_name,
+        model_name,
+        previous_book_id,
+        series_name,
+        auto_start,
+    )
+}
+
+async fn resolve_default_provider(state: &AppState) -> (String, String) {
+    let cfg = state.config_snapshot();
+    let providers = detect_providers(&cfg).await;
+    if let Ok(existing_books) = state.db.list_books() {
+        if let Some(latest) = existing_books.first() {
+            let prev_provider = latest.provider_name.trim();
+            if !prev_provider.is_empty() {
+                if let Some(avail) = providers
+                    .iter()
+                    .find(|p| p.available && p.id == prev_provider)
+                {
+                    let prev_model = latest.model_name.trim();
+                    let model = if !prev_model.is_empty() {
+                        prev_model.to_string()
+                    } else {
+                        avail.default_model.clone()
+                    };
+                    return (prev_provider.to_string(), model);
+                }
+            }
+        }
+    }
+    if let Some(p) = providers.iter().find(|p| p.available) {
+        return (p.id.clone(), p.default_model.clone());
+    }
+    ("ollama".to_string(), cfg.default_ollama_model)
 }
 
 async fn upload_book(
@@ -903,16 +963,23 @@ struct SyncMatchRequest {
     filename: Option<String>,
 }
 
-fn slim_sync_book(b: &BookRow) -> Value {
-    json!({
+fn slim_sync_book(b: &BookRow, is_running: Option<bool>) -> Value {
+    let mut obj = json!({
         "id": b.id,
         "title": b.title,
         "author": b.author,
         "generated_chapters": b.generated_chapters,
         "total_story_chapters": b.total_story_chapters,
+        "status": b.status,
         "updated_at": b.updated_at,
         "etag": compute_book_etag(b),
-    })
+    });
+    if let Some(running) = is_running {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("is_running".to_string(), Value::Bool(running));
+        }
+    }
+    obj
 }
 
 async fn sync_match(
@@ -931,9 +998,149 @@ async fn sync_match(
     )?;
 
     Ok(Json(json!({
-        "match": res.r#match.as_ref().map(slim_sync_book),
+        "match": res.r#match.as_ref().map(|b| slim_sync_book(b, None)),
         "confidence": res.confidence,
-        "candidates": res.candidates.iter().map(slim_sync_book).collect::<Vec<_>>(),
+        "candidates": res.candidates.iter().map(|b| slim_sync_book(b, None)).collect::<Vec<_>>(),
+    })))
+}
+
+async fn sync_upload_book(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    verify_sync_token(&state, &headers)?;
+
+    let mut filename: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut provider_name: Option<String> = None;
+    let mut model_name: Option<String> = None;
+    let mut auto_start = true;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Invalid multipart payload: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                filename = field.file_name().map(str::to_string);
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::bad_request(format!("Failed reading upload: {e}")))?;
+                file_bytes = Some(data.to_vec());
+            }
+            "provider_name" => {
+                if let Ok(v) = field.text().await {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        provider_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "model_name" => {
+                if let Ok(v) = field.text().await {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        model_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "auto_start" => {
+                if let Ok(v) = field.text().await {
+                    auto_start = !matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| ApiError::bad_request("Missing 'file' field."))?;
+    let original_filename = filename.unwrap_or_else(|| "upload.epub".to_string());
+    let lower = original_filename.to_lowercase();
+    if !(lower.ends_with(".epub") || lower.ends_with(".kfx") || lower.ends_with(".kfx-zip")) {
+        return Err(ApiError::bad_request(
+            "Unsupported file type. Please upload an .epub, .kfx, or .kfx-zip file.",
+        ));
+    }
+
+    let cfg = state.config_snapshot();
+    cfg.ensure_dirs().map_err(|e| ApiError::internal(e.to_string()))?;
+    let dest = cfg.uploads_dir().join(safe_upload_filename(&original_filename));
+    std::fs::write(&dest, &bytes).map_err(|e| ApiError::internal(e.to_string()))?;
+    let file_hash = koreader_partial_md5(&dest).ok();
+
+    // Fast-path dedupe by exact KOReader partial_md5 before parsing
+    if let Some(ref h) = file_hash {
+        let existing_hash = state
+            .db
+            .match_book(Some(h.as_str()), None, None, None, None, None)?;
+        if existing_hash.confidence.as_deref() == Some("exact_hash") {
+            if let Some(book) = existing_hash.r#match {
+                let _ = std::fs::remove_file(&dest);
+                let is_running = state.manager.is_running(&book.id);
+                return Ok(Json(json!({
+                    "book": slim_sync_book(&book, Some(is_running)),
+                    "already_existed": true,
+                })));
+            }
+        }
+    }
+
+    let parsed = parse_uploaded_ebook(&dest, &original_filename)?;
+
+    // Secondary dedupe by identifier or normalized title+author (cross-format)
+    let existing_meta = state.db.match_book(
+        file_hash.as_deref(),
+        Some(&parsed.title),
+        Some(&parsed.author),
+        parsed.asin.as_deref(),
+        parsed.isbn.as_deref(),
+        Some(&original_filename),
+    )?;
+    if matches!(
+        existing_meta.confidence.as_deref(),
+        Some("exact_hash" | "identifier" | "title_author")
+    ) {
+        if let Some(book) = existing_meta.r#match {
+            let _ = std::fs::remove_file(&dest);
+            let is_running = state.manager.is_running(&book.id);
+            return Ok(Json(json!({
+                "book": slim_sync_book(&book, Some(is_running)),
+                "already_existed": true,
+            })));
+        }
+    }
+
+    let mut chosen_model = model_name.unwrap_or_default();
+    let chosen_provider = match provider_name {
+        Some(p) => p,
+        None => {
+            let (default_provider, default_model) = resolve_default_provider(&state).await;
+            if chosen_model.is_empty() {
+                chosen_model = default_model;
+            }
+            default_provider
+        }
+    };
+
+    let book = ingest_parsed_book(
+        &state,
+        &parsed,
+        &original_filename,
+        file_hash.as_deref(),
+        &chosen_provider,
+        &chosen_model,
+        None,
+        None,
+        auto_start,
+    )?;
+
+    Ok(Json(json!({
+        "book": slim_sync_book(&book, Some(book.is_running)),
+        "already_existed": false,
     })))
 }
 

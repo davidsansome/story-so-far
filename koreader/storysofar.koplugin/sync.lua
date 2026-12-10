@@ -5,6 +5,7 @@
 local http = require("socket.http")
 local ltn12 = require("ltn12")
 local json = require("json")
+local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local util = require("util")
 
@@ -84,6 +85,97 @@ end
 function Sync.getStatus(base_url, api_token, book_id)
     local url = normalize_base_url(base_url) .. "/api/sync/books/" .. book_id .. "/status"
     return request_json("GET", url, api_token, nil, 8)
+end
+
+--- Stream-upload a local ebook file (.epub, .kfx, .kfx-zip) to POST /api/sync/upload.
+--- Returns: (data_tbl|nil, err_or_nil, http_code_or_nil)
+function Sync.uploadBook(base_url, api_token, file_path, opts)
+    opts = opts or {}
+    if not file_path or file_path == "" then
+        return nil, "Missing file path"
+    end
+
+    local file_size = lfs.attributes(file_path, "size")
+    if not file_size then
+        return nil, "Cannot stat book file: " .. tostring(file_path)
+    end
+
+    local f, ferr = io.open(file_path, "rb")
+    if not f then
+        return nil, "Cannot open book file: " .. tostring(ferr)
+    end
+
+    local filename = file_path:match("([^/\\]+)$") or "book.epub"
+    local safe_filename = filename:gsub("\\", "\\\\"):gsub('"', '\\"')
+    local content_type = "application/octet-stream"
+    if filename:lower():match("%.epub$") then
+        content_type = "application/epub+zip"
+    end
+
+    local boundary = "----StorySoFarBoundary" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
+    local prefix = table.concat({
+        "--" .. boundary,
+        string.format('Content-Disposition: form-data; name="file"; filename="%s"', safe_filename),
+        "Content-Type: " .. content_type,
+        "",
+        "",
+    }, "\r\n")
+
+    local suffix_parts = { "" }
+    if opts.auto_start ~= nil then
+        table.insert(suffix_parts, "--" .. boundary)
+        table.insert(suffix_parts, 'Content-Disposition: form-data; name="auto_start"')
+        table.insert(suffix_parts, "")
+        table.insert(suffix_parts, opts.auto_start and "true" or "false")
+    end
+    table.insert(suffix_parts, "--" .. boundary .. "--")
+    table.insert(suffix_parts, "")
+    local suffix = table.concat(suffix_parts, "\r\n")
+
+    local total_len = #prefix + file_size + #suffix
+    local url = normalize_base_url(base_url) .. "/api/sync/upload"
+    local headers = build_headers(api_token, {
+        ["Accept"] = "application/json",
+        ["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+        ["Content-Length"] = tostring(total_len),
+    })
+
+    local resp_chunks = {}
+    http.TIMEOUT = opts.timeout or 120
+    local ok, code = http.request({
+        url = url,
+        method = "POST",
+        headers = headers,
+        source = ltn12.source.cat(
+            ltn12.source.string(prefix),
+            ltn12.source.file(f),
+            ltn12.source.string(suffix)
+        ),
+        sink = ltn12.sink.table(resp_chunks),
+    })
+
+    -- Ensure handle is closed if the request aborted before EOF
+    pcall(function() f:close() end)
+
+    if not ok then
+        return nil, "Upload failed: " .. tostring(code)
+    end
+
+    local raw = table.concat(resp_chunks)
+    local status_num = tonumber(code) or 0
+    if status_num < 200 or status_num >= 300 then
+        local ok_err, decoded = pcall(json.decode, raw)
+        local detail = (ok_err and type(decoded) == "table" and decoded.detail) or raw
+        return nil, string.format("HTTP %s: %s", tostring(code), tostring(detail)), status_num
+    end
+
+    local ok_dec, data = pcall(json.decode, raw)
+    if not ok_dec or type(data) ~= "table" then
+        return nil, "Invalid JSON from server", status_num
+    end
+
+    logger.info("StorySoFar: uploaded book", filename, "-> id=", data.book and data.book.id)
+    return data, nil, status_num
 end
 
 --- Download .storysofar.sqlite atomically into dest_path.

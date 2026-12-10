@@ -36,13 +36,29 @@ local _dict_hook_installed = false
 
 function StorySoFar:init()
     _active_plugin = self
+    self._auto_upload_attempted = false
+    self._auto_upload_task = nil
     self.ui.menu:registerToMainMenu(self)
     self:registerDispatcherActions()
     self:registerHighlightHook()
     self:registerDictionaryHook()
 end
 
+function StorySoFar:onReaderReady()
+    self:scheduleAutoUpload(1.5)
+end
+
+function StorySoFar:onNetworkConnected()
+    if not self._auto_upload_attempted then
+        self:scheduleAutoUpload(2.0)
+    end
+end
+
 function StorySoFar:onCloseDocument()
+    if self._auto_upload_task then
+        UIManager:unschedule(self._auto_upload_task)
+        self._auto_upload_task = nil
+    end
     if _active_plugin == self then
         _active_plugin = nil
     end
@@ -107,6 +123,24 @@ end
 
 function StorySoFar:getServerUrl()
     return G_reader_settings:readSetting("storysofar_server_url") or "http://192.168.1.100:8000"
+end
+
+function StorySoFar:hasConfiguredServerUrl()
+    local url = G_reader_settings:readSetting("storysofar_server_url")
+    return type(url) == "string" and url:match("^%s*(.-)%s*$") ~= ""
+end
+
+function StorySoFar:isAutoUploadEnabled()
+    return G_reader_settings:nilOrTrue("storysofar_auto_upload")
+end
+
+function StorySoFar:isUploadableBookFile(file)
+    if not file or file == "" then return false end
+    local lower = file:lower()
+    if not (lower:match("%.epub$") or lower:match("%.kfx$") or lower:match("%.kfx%-zip$")) then
+        return false
+    end
+    return lfs.attributes(file, "mode") == "file"
 end
 
 function StorySoFar:getApiToken()
@@ -617,16 +651,22 @@ function StorySoFar:promptSyncIfMissing()
     UIManager:show(dlg)
 end
 
-function StorySoFar:downloadBookById(book_id, book_title)
+function StorySoFar:downloadBookById(book_id, book_title, quiet)
     local dest = self:getSidecarPath()
     if not dest then
-        UIManager:show(InfoMessage:new{ text = _("Cannot locate book .sdr folder.") })
+        if not quiet then
+            UIManager:show(InfoMessage:new{ text = _("Cannot locate book .sdr folder.") })
+        end
         return
     end
     local etag = self.ui.doc_settings:readSetting("storysofar_etag")
     local status, res = Sync.downloadSidecar(self:getServerUrl(), self:getApiToken(), book_id, dest, etag)
     if not status then
-        UIManager:show(InfoMessage:new{ text = _("Sync failed: ") .. tostring(res) })
+        if quiet then
+            logger.warn("StorySoFar: background sidecar download failed:", res)
+        else
+            UIManager:show(InfoMessage:new{ text = _("Sync failed: ") .. tostring(res) })
+        end
         return
     end
     self.ui.doc_settings:saveSetting("storysofar_book_id", book_id)
@@ -634,10 +674,12 @@ function StorySoFar:downloadBookById(book_id, book_title)
         self.ui.doc_settings:saveSetting("storysofar_etag", res)
     end
     if status == "not_modified" then
-        UIManager:show(InfoMessage:new{
-            text = string.format(_("StorySoFar is already up to date for \"%s\"."), book_title or "this book"),
-            timeout = 2,
-        })
+        if not quiet then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("StorySoFar is already up to date for \"%s\"."), book_title or "this book"),
+                timeout = 2,
+            })
+        end
     else
         UIManager:show(InfoMessage:new{
             text = string.format(_("Synced \"%s\" for offline reading!"), book_title or "this book"),
@@ -646,8 +688,126 @@ function StorySoFar:downloadBookById(book_id, book_title)
     end
 end
 
+function StorySoFar:uploadCurrentBook(opts)
+    opts = opts or {}
+    local quiet = opts.quiet == true
+    local file = self.ui and self.ui.document and self.ui.document.file or ""
+    if not self:isUploadableBookFile(file) then
+        if not quiet then
+            UIManager:show(InfoMessage:new{
+                text = _("Unsupported file format. StorySoFar only supports .epub, .kfx, and .kfx-zip books."),
+                timeout = 4,
+            })
+        end
+        return false
+    end
+
+    local up_res, up_err = Sync.uploadBook(self:getServerUrl(), self:getApiToken(), file)
+    if not up_res or not up_res.book then
+        logger.warn("StorySoFar: book upload failed:", up_err)
+        if not quiet then
+            UIManager:show(InfoMessage:new{
+                text = _("Upload failed: ") .. tostring(up_err),
+                timeout = 4,
+            })
+        end
+        return false
+    end
+
+    local book = up_res.book
+    if self.ui and self.ui.doc_settings then
+        self.ui.doc_settings:saveSetting("storysofar_book_id", book.id)
+    end
+
+    local title = book.title or (self.ui.doc_props and self.ui.doc_props.title) or file:match("([^/\\]+)$") or "book"
+    if up_res.already_existed then
+        if (book.generated_chapters or 0) > 0 then
+            self:downloadBookById(book.id, title, quiet)
+        elseif not quiet then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("StorySoFar: Linked existing book \"%s\"."), title),
+                timeout = 2,
+            })
+        end
+    else
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("StorySoFar: Uploaded \"%s\" to server."), title),
+            timeout = 3,
+        })
+    end
+    return true
+end
+
+function StorySoFar:scheduleAutoUpload(delay)
+    if not self:isAutoUploadEnabled() then return end
+    if not self:hasConfiguredServerUrl() then return end
+    if not self.ui or not self.ui.doc_settings or not self.ui.document then return end
+    if self.ui.doc_settings:readSetting("storysofar_book_id") then return end
+    if self:hasLocalSidecar() then return end
+    if not self:isUploadableBookFile(self.ui.document.file) then return end
+    if self._auto_upload_attempted then return end
+
+    if self._auto_upload_task then
+        UIManager:unschedule(self._auto_upload_task)
+    end
+    self._auto_upload_task = function()
+        self._auto_upload_task = nil
+        self:autoUploadIfNew()
+    end
+    UIManager:scheduleIn(delay or 1.5, self._auto_upload_task)
+end
+
+function StorySoFar:autoUploadIfNew()
+    if self._auto_upload_attempted then return end
+    if not self:isAutoUploadEnabled() or not self:hasConfiguredServerUrl() then return end
+    if not self.ui or not self.ui.doc_settings or not self.ui.document then return end
+    if self.ui.doc_settings:readSetting("storysofar_book_id") or self:hasLocalSidecar() then return end
+
+    local file = self.ui.document.file
+    if not self:isUploadableBookFile(file) then return end
+
+    if not NetworkMgr:isOnline() then
+        logger.dbg("StorySoFar: offline, deferring auto-upload until Wi-Fi connects")
+        return
+    end
+
+    self._auto_upload_attempted = true
+
+    local base_url = self:getServerUrl()
+    local token = self:getApiToken()
+    local identity = self:collectBookIdentity()
+
+    local res, err = Sync.matchBook(base_url, token, identity)
+    if not res then
+        logger.warn("StorySoFar: auto-upload match check failed:", err)
+        return
+    end
+
+    if res.match and (res.confidence == "exact_hash" or res.confidence == "identifier" or res.confidence == "title_author") then
+        self.ui.doc_settings:saveSetting("storysofar_book_id", res.match.id)
+        if (res.match.generated_chapters or 0) > 0 then
+            self:downloadBookById(res.match.id, res.match.title, true)
+        end
+        return
+    end
+
+    logger.info("StorySoFar: new book detected, uploading to server:", file)
+    self:uploadCurrentBook({ quiet = true })
+end
+
 function StorySoFar:showManualBookPicker(candidates)
     local items = {}
+    local file = self.ui and self.ui.document and self.ui.document.file or ""
+    if self:isUploadableBookFile(file) then
+        table.insert(items, {
+            text = _("⬆ Upload This Book to Server"),
+            bold = true,
+            callback = function()
+                UIManager:close(self._picker_menu)
+                self:uploadCurrentBook({ quiet = false })
+            end,
+        })
+    end
     for _, b in ipairs(candidates) do
         table.insert(items, {
             text = string.format("%s — %s", b.title, b.author or ""),
@@ -699,9 +859,11 @@ function StorySoFar:syncCurrentBook(force_manual_pick)
             self:downloadBookById(res.match.id, res.match.title)
         elseif res.candidates and #res.candidates > 0 then
             self:showManualBookPicker(res.candidates)
+        elseif self:isUploadableBookFile(self.ui.document and self.ui.document.file or "") then
+            self:uploadCurrentBook({ quiet = false })
         else
             UIManager:show(InfoMessage:new{
-                text = _("No matching book found on StorySoFar server. Upload it on your PC first."),
+                text = _("No matching book found on StorySoFar server, and this file format cannot be uploaded."),
                 timeout = 4,
             })
         end
@@ -738,6 +900,8 @@ function StorySoFar:showServerUrlDialog()
                                     text = string.format(_("Connected to StorySoFar v%s!"), res.version or "?"),
                                     timeout = 2,
                                 })
+                                self._auto_upload_attempted = false
+                                self:scheduleAutoUpload(0.5)
                             else
                                 UIManager:show(InfoMessage:new{
                                     text = _("Saved, but connection test failed: ") .. tostring(err),
@@ -846,8 +1010,24 @@ function StorySoFar:addToMainMenu(menu_items)
                     callback = function() self:syncCurrentBook(false) end,
                 },
                 {
+                    text = _("Upload Book to Server"),
+                    enabled = self:isUploadableBookFile(self.ui.document and self.ui.document.file or ""),
+                    callback = function()
+                        NetworkMgr:runWhenOnline(function()
+                            self:uploadCurrentBook({ quiet = false })
+                        end)
+                    end,
+                },
+                {
                     text = _("Link to Different Book on Server..."),
                     callback = function() self:syncCurrentBook(true) end,
+                },
+                {
+                    text = _("Auto-upload new books"),
+                    checked_func = function() return self:isAutoUploadEnabled() end,
+                    callback = function()
+                        G_reader_settings:saveSetting("storysofar_auto_upload", not self:isAutoUploadEnabled())
+                    end,
                 },
                 {
                     text = _("Server URL..."),

@@ -4,16 +4,21 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use storysofar_core::config::AppConfig;
 use storysofar_core::db::Database;
 use storysofar_core::models::{ParsedBook, ParsedChapter};
+use storysofar_core::parsers::hashing::koreader_partial_md5;
 use storysofar_core::pipeline::process_book;
 use storysofar_core::providers::{LLMProvider, ProviderError};
 use storysofar_core::server::{build_router, AppState};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
 
 struct FakeLLMProvider {
     chunk_limit: usize,
@@ -431,4 +436,315 @@ async fn test_web_and_koreader_sync_api() {
     assert_eq!(sum["latest_generated"], 2);
     assert_eq!(sum["chapter_recaps"].as_array().unwrap().len(), 1);
     assert_eq!(sum["story_beats"].as_array().unwrap().len(), 2);
+}
+
+fn make_sample_epub(path: &Path, extra_comment: &str) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut zw = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default();
+
+    zw.start_file("mimetype", stored).unwrap();
+    zw.write_all(b"application/epub+zip").unwrap();
+
+    zw.start_file("META-INF/container.xml", deflated).unwrap();
+    zw.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+
+    zw.start_file("OEBPS/content.opf", deflated).unwrap();
+    zw.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="BookId">id-sync-upload-001</dc:identifier>
+    <dc:title>Children of Time</dc:title>
+    <dc:creator>Adrian Tchaikovsky</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#,
+    )
+    .unwrap();
+
+    zw.start_file("OEBPS/toc.ncx", deflated).unwrap();
+    zw.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="id-sync-upload-001"/></head>
+  <docTitle><text>Children of Time</text></docTitle>
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>Chapter 1: Kern's World</text></navLabel>
+      <content src="ch1.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>"#,
+    )
+    .unwrap();
+
+    let ch1_para = "<p>Dr. Avrana Kern stood on the observation deck watching the green world turn beneath the Brin 2 facility. The nanovirus payload was ready for orbital deployment.</p>".repeat(4);
+    zw.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+    zw.write_all(
+        format!("<html><body><!-- {extra_comment} --><h1>Chapter 1: Kern's World</h1>{ch1_para}</body></html>")
+            .as_bytes(),
+    )
+    .unwrap();
+
+    zw.finish().unwrap();
+}
+
+fn build_multipart_upload(
+    boundary: &str,
+    filename: &str,
+    content_type: &str,
+    file_bytes: &[u8],
+    extra_fields: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(b"\r\n");
+    for (k, v) in extra_fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn test_sync_upload_new_book_dedupe_and_auth() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = AppConfig::for_temp_dir(tmp.path());
+    // Avoid probing local Ollama/CLI subprocesses during unit tests
+    cfg.ollama_base_url = "http://127.0.0.1:1".into();
+    cfg.claude_cli_path = "__nonexistent_claude__".into();
+    cfg.agy_cli_path = "__nonexistent_agy__".into();
+    let state = AppState::new(cfg).unwrap();
+    let app = build_router(state.clone(), None);
+
+    let epub_path = tmp.path().join("new_book.epub");
+    make_sample_epub(&epub_path, "variant-a");
+    let epub_bytes = std::fs::read(&epub_path).unwrap();
+    let expected_md5 = koreader_partial_md5(&epub_path).unwrap();
+    let boundary = "----StorySoFarTestBoundary";
+
+    // 1. Unsupported extension rejected with 400
+    let bad_body = build_multipart_upload(
+        boundary,
+        "notes.pdf",
+        "application/pdf",
+        b"%PDF-1.4",
+        &[("auto_start", "false")],
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(bad_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. First upload succeeds with already_existed=false
+    let up1_body = build_multipart_upload(
+        boundary,
+        "new_book.epub",
+        "application/epub+zip",
+        &epub_bytes,
+        &[("auto_start", "false")],
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(up1_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body1: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body1["already_existed"], false);
+    assert!(!body1["book"]["id"].as_str().unwrap_or("").is_empty());
+    assert!(!body1["book"]["etag"].as_str().unwrap_or("").is_empty());
+    assert_eq!(body1["book"]["status"], "pending");
+    assert_eq!(body1["book"]["is_running"], false);
+
+    // Confirm exact_hash match now finds the auto-uploaded book
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/match")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "partial_md5": expected_md5 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let m: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(m["confidence"], "exact_hash");
+    assert_eq!(m["match"]["id"], body1["book"]["id"]);
+
+    // 3. Re-uploading the same file is idempotent (already_existed=true, no duplicate)
+    let up2_body = build_multipart_upload(
+        boundary,
+        "new_book.epub",
+        "application/epub+zip",
+        &epub_bytes,
+        &[("auto_start", "false")],
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(up2_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body2: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body2["already_existed"], true);
+    assert_eq!(body2["book"]["id"], body1["book"]["id"]);
+
+    // 4. Secondary dedupe by title+author when file bytes / partial_md5 differ
+    let epub2_path = tmp.path().join("new_book_repacked.epub");
+    make_sample_epub(&epub2_path, "variant-b-different-bytes");
+    let epub2_bytes = std::fs::read(&epub2_path).unwrap();
+    assert_ne!(
+        koreader_partial_md5(&epub2_path).unwrap(),
+        expected_md5,
+        "Expected repacked EPUB to have a different partial_md5"
+    );
+    let up3_body = build_multipart_upload(
+        boundary,
+        "new_book_repacked.epub",
+        "application/epub+zip",
+        &epub2_bytes,
+        &[("auto_start", "false")],
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(up3_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body3: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body3["already_existed"], true);
+    assert_eq!(body3["book"]["id"], body1["book"]["id"]);
+
+    let list_resp = app
+        .clone()
+        .oneshot(Request::get("/api/sync/books").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let list_body: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_body["books"].as_array().unwrap().len(), 1);
+
+    // 5. Bearer token enforcement when api_token is set
+    {
+        let mut cfg_guard = state.config.write().unwrap();
+        cfg_guard.api_token = "secret-koreader-token".into();
+    }
+
+    let unauth_body = build_multipart_upload(
+        boundary,
+        "new_book.epub",
+        "application/epub+zip",
+        &epub_bytes,
+        &[("auto_start", "false")],
+    );
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(unauth_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_body = build_multipart_upload(
+        boundary,
+        "new_book.epub",
+        "application/epub+zip",
+        &epub_bytes,
+        &[("auto_start", "false")],
+    );
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(header::AUTHORIZATION, "Bearer secret-koreader-token")
+                .body(Body::from(auth_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::OK);
+    let auth_json: Value =
+        serde_json::from_slice(&auth.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(auth_json["already_existed"], true);
 }
