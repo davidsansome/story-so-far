@@ -80,7 +80,7 @@ export const EntityDrawer: React.FC<EntityDrawerProps> = ({
               <p className="small muted">No recorded events up to Chapter {upTo}.</p>
             ) : (
               <div>
-                {detail.timeline.map((ev, i) => (
+                {[...detail.timeline].reverse().map((ev, i) => (
                   <div key={`${ev.book_id}-${ev.story_index}-${i}`} className="timeline-item">
                     <div className="timeline-meta">
                       {ev.book_id !== bookId ? `${ev.book_title} · ` : ""}
