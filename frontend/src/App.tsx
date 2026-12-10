@@ -9,6 +9,7 @@ import type { Book, ProviderInfo, ServerInfo } from "./types";
 export const App: React.FC = () => {
   const [apiBase, setApiBase] = useState("");
   const [books, setBooks] = useState<Book[]>([]);
+  const [booksLoaded, setBooksLoaded] = useState(false);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
@@ -16,23 +17,36 @@ export const App: React.FC = () => {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const refreshAll = useCallback(async () => {
+  const refreshBooks = useCallback(async () => {
     try {
       const base = await getApiBase();
       setApiBase(base);
-      const [booksRes, provRes, infoRes] = await Promise.all([
-        api.listBooks(),
-        api.getProviders(),
-        api.getServerInfo(),
-      ]);
+      const booksRes = await api.listBooks();
       setBooks(booksRes.books);
-      setProviders(provRes.providers);
-      setServerInfo(infoRes);
+      setBooksLoaded(true);
       setError(null);
     } catch (e) {
+      setBooksLoaded(true);
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
+
+  const refreshMetadata = useCallback(async () => {
+    await getApiBase();
+    api
+      .getServerInfo()
+      .then((infoRes) => setServerInfo(infoRes))
+      .catch(() => {});
+    api
+      .getProviders()
+      .then((provRes) => setProviders(provRes.providers))
+      .catch(() => {});
+  }, []);
+
+  const refreshAll = useCallback(() => {
+    void refreshBooks();
+    void refreshMetadata();
+  }, [refreshBooks, refreshMetadata]);
 
   useEffect(() => {
     refreshAll();
@@ -62,7 +76,7 @@ export const App: React.FC = () => {
             className="brand"
             onClick={() => {
               setSelectedBookId(null);
-              refreshAll();
+              void refreshBooks();
             }}
           >
             <span className="brand-badge">
@@ -110,11 +124,11 @@ export const App: React.FC = () => {
           providers={providers}
           onBack={() => {
             setSelectedBookId(null);
-            refreshAll();
+            void refreshBooks();
           }}
           onDeleted={() => {
             setSelectedBookId(null);
-            refreshAll();
+            void refreshBooks();
           }}
         />
       ) : (
@@ -130,7 +144,7 @@ export const App: React.FC = () => {
 
           {error && <div className="error-text" style={{ marginBottom: "1rem" }}>{error}</div>}
 
-          {books.length === 0 ? (
+          {!booksLoaded ? null : books.length === 0 ? (
             <div className="empty-state">
               <BookOpen size={40} color="var(--accent)" />
               <h2>No books yet</h2>
@@ -206,7 +220,7 @@ export const App: React.FC = () => {
           onClose={() => setShowAddModal(false)}
           onAdded={(book) => {
             setShowAddModal(false);
-            refreshAll();
+            void refreshBooks();
             setSelectedBookId(book.id);
           }}
         />

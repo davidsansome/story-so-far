@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS chapters (
 CREATE INDEX IF NOT EXISTS idx_chapters_book_story
     ON chapters(book_id, story_index);
 
+CREATE INDEX IF NOT EXISTS idx_chapters_book_skipped
+    ON chapters(book_id, is_skipped);
+
 CREATE TABLE IF NOT EXISTS chapter_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -137,12 +140,13 @@ impl Database {
         let conn = Connection::open(&self.db_path)
             .with_context(|| format!("Failed to open SQLite database at {:?}", self.db_path))?;
         conn.busy_timeout(Duration::from_secs(30))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(conn)
     }
 
     pub fn init_schema(&self) -> Result<()> {
         let conn = self.connect()?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA_SQL)?;
 
         // Lightweight forward migrations for existing databases

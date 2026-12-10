@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::exporter::{export_sidecar_json, export_sidecar_sqlite};
-use crate::models::{BookRow, StoryBeat, APP_VERSION};
+use crate::models::{BookRow, ProviderInfo, StoryBeat, APP_VERSION};
 use crate::parsers::hashing::koreader_partial_md5;
 use crate::parsers::{parse_ebook, ParseError};
 use crate::pipeline::BookGenerationManager;
@@ -21,16 +21,19 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
+
+const PROVIDERS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub db: Database,
     pub manager: BookGenerationManager,
+    providers_cache: Arc<tokio::sync::Mutex<Option<(Instant, Vec<ProviderInfo>)>>>,
 }
 
 impl AppState {
@@ -42,11 +45,30 @@ impl AppState {
             config: Arc::new(RwLock::new(config)),
             db,
             manager,
+            providers_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
         self.config.read().unwrap().clone()
+    }
+
+    pub async fn get_or_detect_providers(&self) -> Vec<ProviderInfo> {
+        let mut cache = self.providers_cache.lock().await;
+        if let Some((cached_at, ref providers)) = *cache {
+            if cached_at.elapsed() < PROVIDERS_CACHE_TTL {
+                return providers.clone();
+            }
+        }
+        let cfg = self.config_snapshot();
+        let providers = detect_providers(&cfg).await;
+        *cache = Some((Instant::now(), providers.clone()));
+        providers
+    }
+
+    pub async fn invalidate_providers_cache(&self) {
+        let mut cache = self.providers_cache.lock().await;
+        *cache = None;
     }
 }
 
@@ -292,6 +314,8 @@ async fn update_settings(
         cfg.clone()
     };
 
+    state.invalidate_providers_cache().await;
+
     Ok(Json(json!({
         "settings": updated,
         "restart_required": restart_required,
@@ -303,8 +327,7 @@ async fn update_settings(
 // ---------------------------------------------------------------------------
 
 async fn get_providers(State(state): State<AppState>) -> Json<Value> {
-    let cfg = state.config_snapshot();
-    let providers = detect_providers(&cfg).await;
+    let providers = state.get_or_detect_providers().await;
     Json(json!({ "providers": providers }))
 }
 

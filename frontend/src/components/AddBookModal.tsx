@@ -20,6 +20,7 @@ export const AddBookModal: React.FC<AddBookModalProps> = ({
   const firstAvailable = providers.find((p) => p.available) ?? providers[0];
   const [providerId, setProviderId] = useState(firstAvailable?.id ?? "ollama");
   const [modelId, setModelId] = useState(firstAvailable?.default_model ?? "");
+  const [providerInitialized, setProviderInitialized] = useState(providers.length > 0);
   const [previousBookId, setPreviousBookId] = useState("");
   const [seriesName, setSeriesName] = useState("");
   const [autoStart, setAutoStart] = useState(true);
@@ -29,6 +30,17 @@ export const AddBookModal: React.FC<AddBookModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const activeProvider = providers.find((p) => p.id === providerId);
+
+  useEffect(() => {
+    if (!providerInitialized && providers.length > 0) {
+      const next = providers.find((p) => p.available) ?? providers[0];
+      if (next) {
+        setProviderId(next.id);
+        setModelId(next.default_model ?? next.models[0]?.id ?? "");
+      }
+      setProviderInitialized(true);
+    }
+  }, [providers, providerInitialized]);
 
   useEffect(() => {
     if (activeProvider) {

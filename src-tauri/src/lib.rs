@@ -68,27 +68,51 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![get_api_base_url, open_data_dir])
         .setup(move |app| {
-            // Spawn the embedded Axum server on Tauri's async runtime
+            // Bind the embedded Axum server synchronously so it is ready before the WebView fetches /api/books
             let addr_str = format!("{bind_host}:{bind_port}");
-            tauri::async_runtime::spawn(async move {
-                let router = build_router(server_state, static_dir);
-                match addr_str.parse::<SocketAddr>() {
-                    Ok(addr) => match tokio::net::TcpListener::bind(addr).await {
-                        Ok(listener) => {
+            let std_listener = match addr_str.parse::<SocketAddr>() {
+                Ok(addr) => match std::net::TcpListener::bind(addr) {
+                    Ok(listener) => {
+                        if let Err(err) = listener.set_nonblocking(true) {
+                            error!("Failed to set StorySoFar listener nonblocking: {err}");
+                            None
+                        } else {
                             info!("StorySoFar embedded server listening on http://{addr}");
+                            Some(listener)
+                        }
+                    }
+                    Err(err) => {
+                        error!("Failed to bind StorySoFar server to {addr}: {err}");
+                        None
+                    }
+                },
+                Err(err) => {
+                    error!("Invalid bind address '{addr_str}': {err}");
+                    None
+                }
+            };
+
+            let warmup_state = server_state.clone();
+            tauri::async_runtime::spawn(async move {
+                // Pre-warm provider detection in the background so it doesn't delay UI startup
+                let _ = warmup_state.get_or_detect_providers().await;
+            });
+
+            if let Some(std_listener) = std_listener {
+                tauri::async_runtime::spawn(async move {
+                    let router = build_router(server_state, static_dir);
+                    match tokio::net::TcpListener::from_std(std_listener) {
+                        Ok(listener) => {
                             if let Err(err) = axum::serve(listener, router).await {
                                 error!("Embedded server error: {err}");
                             }
                         }
                         Err(err) => {
-                            error!("Failed to bind StorySoFar server to {addr}: {err}");
+                            error!("Failed to convert StorySoFar listener for Tokio: {err}");
                         }
-                    },
-                    Err(err) => {
-                        error!("Invalid bind address '{addr_str}': {err}");
                     }
-                }
-            });
+                });
+            }
 
             // System tray so generation & KOReader Wi-Fi sync can keep running in the background
             let show_item = MenuItem::with_id(app, "show", "Open StorySoFar", true, None::<&str>)?;
