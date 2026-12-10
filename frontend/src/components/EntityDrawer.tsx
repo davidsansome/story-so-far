@@ -60,9 +60,6 @@ export const EntityDrawer: React.FC<EntityDrawerProps> = ({
             )}
 
             <div style={{ marginBottom: "1.15rem" }}>
-              <div className="small muted" style={{ fontWeight: 600, marginBottom: "0.3rem" }}>
-                SUMMARY AS OF CHAPTER {upTo}
-              </div>
               <div className="prose" style={{ fontSize: "0.96rem" }}>
                 <RichText text={detail.summary_so_far} onEntityClick={onSelectEntity} />
               </div>
