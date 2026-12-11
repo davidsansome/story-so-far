@@ -2,6 +2,7 @@ mod window_state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use storysofar_core::config::AppConfig;
 use storysofar_core::exporter::{export_sidecar_json, export_sidecar_sqlite};
 use storysofar_core::server::{build_router, AppState};
@@ -15,6 +16,32 @@ use window_state::{window_state_path, WindowSizeTracker};
 struct DesktopState {
     api_base_url: String,
     app_state: AppState,
+    needs_window_restore: AtomicBool,
+}
+
+fn should_start_minimized<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| {
+        matches!(
+            arg.as_ref(),
+            "--minimized" | "--start-minimized" | "--hidden" | "--tray"
+        )
+    })
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let desktop = app.state::<DesktopState>();
+        if desktop.needs_window_restore.swap(false, Ordering::SeqCst) {
+            app.state::<WindowSizeTracker>().restore_window(&win);
+        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -85,6 +112,7 @@ pub fn run() {
     let server_state = app_state.clone();
     let static_dir = find_static_dir();
     let window_size_tracker = WindowSizeTracker::new(window_state_path());
+    let start_minimized = should_start_minimized(std::env::args());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -92,6 +120,7 @@ pub fn run() {
         .manage(DesktopState {
             api_base_url,
             app_state: app_state.clone(),
+            needs_window_restore: AtomicBool::new(true),
         })
         .manage(window_size_tracker)
         .invoke_handler(tauri::generate_handler![
@@ -158,18 +187,17 @@ pub fn run() {
                 .tooltip("StorySoFar — Ebook Companion & Sync Server")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "quit" => {
-                        let tracker = app.state::<WindowSizeTracker>();
-                        if let Some(win) = app.get_webview_window("main") {
-                            tracker.record_from_webview_window(&win);
+                        let desktop = app.state::<DesktopState>();
+                        if !desktop.needs_window_restore.load(Ordering::SeqCst) {
+                            let tracker = app.state::<WindowSizeTracker>();
+                            if let Some(win) = app.get_webview_window("main") {
+                                tracker.record_from_webview_window(&win);
+                            }
+                            tracker.save();
                         }
-                        tracker.save();
                         app.exit(0);
                     }
                     _ => {}
@@ -181,19 +209,16 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
             app.manage(tray);
 
-            if let Some(win) = app.get_webview_window("main") {
-                app.state::<WindowSizeTracker>().restore_window(&win);
-                let _ = win.show();
+            if start_minimized {
+                info!("Starting StorySoFar hidden in system tray (--minimized)");
+            } else {
+                show_main_window(app.handle());
             }
 
             Ok(())
@@ -204,8 +229,11 @@ pub fn run() {
             }
             match event {
                 WindowEvent::Resized(size) => {
-                    let tracker = window.app_handle().state::<WindowSizeTracker>();
-                    tracker.record_resize(window, *size);
+                    let desktop = window.app_handle().state::<DesktopState>();
+                    if !desktop.needs_window_restore.load(Ordering::SeqCst) {
+                        let tracker = window.app_handle().state::<WindowSizeTracker>();
+                        tracker.record_resize(window, *size);
+                    }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     let tracker = window.app_handle().state::<WindowSizeTracker>();
@@ -227,4 +255,43 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running StorySoFar Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_start_minimized;
+
+    #[test]
+    fn start_minimized_defaults_to_false() {
+        assert!(!should_start_minimized(["storysofar-desktop.exe"]));
+        assert!(!should_start_minimized([
+            "storysofar-desktop.exe",
+            "--other-flag"
+        ]));
+    }
+
+    #[test]
+    fn start_minimized_matches_supported_flags() {
+        assert!(should_start_minimized([
+            "storysofar-desktop.exe",
+            "--minimized"
+        ]));
+        assert!(should_start_minimized([
+            "storysofar-desktop.exe",
+            "--start-minimized"
+        ]));
+        assert!(should_start_minimized([
+            "storysofar-desktop.exe",
+            "--tray"
+        ]));
+        assert!(should_start_minimized([
+            "storysofar-desktop.exe",
+            "--hidden"
+        ]));
+    }
+
+    #[test]
+    fn start_minimized_ignores_argv0() {
+        assert!(!should_start_minimized(["--minimized"]));
+    }
 }
