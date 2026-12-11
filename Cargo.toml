@@ -9,3 +9,11 @@ members = [
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
+
+# Smaller debug builds: line numbers for our own code (enough for backtraces),
+# no debug info for dependencies. Cuts target/ size substantially.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
