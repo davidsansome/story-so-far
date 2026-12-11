@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::progress::{StreamChunk, StreamTokenCallback};
-use crate::providers::{LLMProvider, ProviderError};
+use crate::providers::{CancelToken, LLMProvider, ProviderError};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use ollama_rs::Ollama;
@@ -50,7 +50,7 @@ impl LLMProvider for OllamaProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
-        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None, None)
             .await
     }
 
@@ -60,7 +60,12 @@ impl LLMProvider for OllamaProvider {
         user_prompt: &str,
         json_schema: &Value,
         on_token: Option<StreamTokenCallback>,
+        cancel: Option<&CancelToken>,
     ) -> Result<String, ProviderError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ProviderError::Cancelled);
+        }
+
         let url = format!("{}/api/chat", self.base_url);
         let num_ctx: u32 = std::env::var("STORYSOFAR_OLLAMA_NUM_CTX")
             .ok()
@@ -80,18 +85,22 @@ impl LLMProvider for OllamaProvider {
             ]
         });
 
-        let resp = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                ProviderError::Message(format!(
-                    "Could not reach Ollama at {}. Is Ollama running? ({e})",
-                    self.base_url
-                ))
-            })?;
+        let send_fut = self.client.post(&url).json(&payload).send();
+        let resp = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => return Err(ProviderError::Cancelled),
+                res = send_fut => res,
+            }
+        } else {
+            send_fut.await
+        }
+        .map_err(|e| {
+            ProviderError::Message(format!(
+                "Could not reach Ollama at {}. Is Ollama running? ({e})",
+                self.base_url
+            ))
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -107,7 +116,19 @@ impl LLMProvider for OllamaProvider {
         let mut line_buf = String::new();
         let mut full_content = String::new();
 
-        while let Some(chunk_res) = stream.next().await {
+        loop {
+            let next_chunk = if let Some(tok) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(ProviderError::Cancelled),
+                    chunk = stream.next() => chunk,
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
             let bytes = chunk_res
                 .map_err(|e| ProviderError::Message(format!("Ollama stream error: {e}")))?;
             line_buf.push_str(&String::from_utf8_lossy(&bytes));

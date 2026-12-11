@@ -640,7 +640,7 @@ async fn delete_book(
     if state.db.get_book(&book_id)?.is_none() {
         return Err(ApiError::not_found("Book not found"));
     }
-    state.manager.pause(&book_id);
+    state.manager.pause(&book_id).await;
     state.db.delete_book(&book_id)?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -679,7 +679,7 @@ async fn pause_generation(
     if state.db.get_book(&book_id)?.is_none() {
         return Err(ApiError::not_found("Book not found"));
     }
-    let paused = state.manager.pause(&book_id);
+    let paused = state.manager.pause(&book_id).await;
     Ok(Json(json!({ "pause_requested": paused })))
 }
 

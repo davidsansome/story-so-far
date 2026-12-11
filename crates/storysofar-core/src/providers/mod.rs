@@ -9,14 +9,76 @@ use regex::Regex;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
+use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
 
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("{0}")]
     Message(String),
+    #[error("Generation cancelled")]
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub struct CancelToken {
+    tx: Arc<watch::Sender<bool>>,
+    external_flag: Option<Arc<AtomicBool>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            external_flag: None,
+        }
+    }
+
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        let initial = flag.load(Ordering::Relaxed);
+        let (tx, _rx) = watch::channel(initial);
+        Self {
+            tx: Arc::new(tx),
+            external_flag: Some(flag),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(ref f) = self.external_flag {
+            f.store(true, Ordering::SeqCst);
+        }
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+            || self
+                .external_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow_and_update() || self.is_cancelled() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
 }
 
 /// Extract and parse a JSON object from raw LLM or CLI envelope output.
@@ -100,10 +162,18 @@ pub trait LLMProvider: Send + Sync {
         user_prompt: &str,
         json_schema: &Value,
         on_token: Option<StreamTokenCallback>,
+        cancel: Option<&CancelToken>,
     ) -> Result<String, ProviderError> {
-        let out = self
-            .complete_raw(system_prompt, user_prompt, json_schema)
-            .await?;
+        let out = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => return Err(ProviderError::Cancelled),
+                res = self.complete_raw(system_prompt, user_prompt, json_schema) => res?,
+            }
+        } else {
+            self.complete_raw(system_prompt, user_prompt, json_schema)
+                .await?
+        };
         if let Some(cb) = on_token {
             cb(StreamChunk::Content(&out, ((out.len().max(1) + 3) / 4) as u64));
         }
@@ -117,11 +187,32 @@ pub async fn generate_structured<T: DeserializeOwned + JsonSchema>(
     user_prompt: &str,
     max_retries: usize,
 ) -> Result<T, ProviderError> {
-    generate_structured_streaming(provider, system_prompt, user_prompt, max_retries, None, None)
-        .await
+    generate_structured_streaming(
+        provider,
+        system_prompt,
+        user_prompt,
+        max_retries,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 pub type AttemptCallback = Arc<dyn Fn(usize, Option<&str>) + Send + Sync>;
+
+async fn sleep_or_cancel(dur: Duration, cancel: Option<&CancelToken>) -> Result<(), ProviderError> {
+    if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => Err(ProviderError::Cancelled),
+            _ = sleep(dur) => Ok(()),
+        }
+    } else {
+        sleep(dur).await;
+        Ok(())
+    }
+}
 
 pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
     provider: &dyn LLMProvider,
@@ -130,6 +221,7 @@ pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
     max_retries: usize,
     on_token: Option<StreamTokenCallback>,
     on_attempt: Option<AttemptCallback>,
+    cancel: Option<&CancelToken>,
 ) -> Result<T, ProviderError> {
     let schema_obj = schemars::schema_for!(T);
     let schema_val = serde_json::to_value(&schema_obj)
@@ -139,6 +231,9 @@ pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
     let mut last_err = String::new();
 
     for attempt in 0..=max_retries {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ProviderError::Cancelled);
+        }
         if let Some(ref cb) = on_attempt {
             cb(
                 attempt + 1,
@@ -150,7 +245,13 @@ pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
             );
         }
         match provider
-            .complete_raw_streaming(system_prompt, &current_prompt, &schema_val, on_token.clone())
+            .complete_raw_streaming(
+                system_prompt,
+                &current_prompt,
+                &schema_val,
+                on_token.clone(),
+                cancel,
+            )
             .await
         {
             Ok(raw) => match extract_json_object(&raw) {
@@ -164,10 +265,12 @@ pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
                     last_err = e;
                 }
             },
+            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
             Err(e) => {
                 last_err = e.to_string();
                 if attempt < max_retries {
-                    sleep(Duration::from_millis(1500 * (attempt as u64 + 1))).await;
+                    sleep_or_cancel(Duration::from_millis(1500 * (attempt as u64 + 1)), cancel)
+                        .await?;
                     continue;
                 } else {
                     return Err(e);
@@ -179,7 +282,7 @@ pub async fn generate_structured_streaming<T: DeserializeOwned + JsonSchema>(
             current_prompt = format!(
                 "{user_prompt}\n\nPREVIOUS ATTEMPT FAILED JSON/SCHEMA VALIDATION WITH ERROR:\n{last_err}\nReturn ONLY a single valid JSON object matching the required schema, with no extra prose."
             );
-            sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+            sleep_or_cancel(Duration::from_millis(500 * (attempt as u64 + 1)), cancel).await?;
         }
     }
 

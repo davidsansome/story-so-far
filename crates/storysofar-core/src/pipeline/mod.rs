@@ -8,15 +8,17 @@ use crate::progress::{
     GenerationProgress, ProgressHub, StreamChunk, StreamMilestoneTracker, StreamTokenCallback,
 };
 use crate::providers::{
-    create_provider, generate_structured_streaming, AttemptCallback, LLMProvider,
+    create_provider, generate_structured_streaming, AttemptCallback, CancelToken, LLMProvider,
+    ProviderError,
 };
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::error;
 use uuid::Uuid;
@@ -281,6 +283,7 @@ fn make_stream_callbacks(
     model_name: &str,
     chunk_info: Option<(usize, usize)>,
     is_chunk_pass: bool,
+    cancel: &CancelToken,
 ) -> (Option<StreamTokenCallback>, Option<AttemptCallback>) {
     let Some(hub) = hub.cloned() else {
         return (None, None);
@@ -303,8 +306,13 @@ fn make_stream_callbacks(
     let title_tok = title.clone();
     let pname_tok = pname.clone();
     let mname_tok = mname.clone();
+    let cancel_tok = cancel.clone();
+    let cancel_att = cancel.clone();
 
     let on_token: StreamTokenCallback = Arc::new(move |chunk: StreamChunk<'_>| {
+        if cancel_tok.is_cancelled() {
+            return;
+        }
         let (phase, milestone, tokens, chars, tps, elapsed_ms) = {
             let mut tr = tracker_tok.lock().unwrap();
             tr.push(chunk)
@@ -344,6 +352,9 @@ fn make_stream_callbacks(
     });
 
     let on_attempt: AttemptCallback = Arc::new(move |attempt: usize, retry_err: Option<&str>| {
+        if cancel_att.is_cancelled() {
+            return;
+        }
         *current_attempt.lock().unwrap() = attempt;
         {
             let mut tr = tracker.lock().unwrap();
@@ -404,6 +415,7 @@ async fn prepare_chapter_material(
     chapter_title: &str,
     chapter_text: &str,
     hub: Option<&ProgressHub>,
+    cancel: &CancelToken,
 ) -> Result<(String, bool)> {
     let limit = provider.chunk_char_limit().max(4000);
     if chapter_text.chars().count() <= limit {
@@ -415,6 +427,9 @@ async fn prepare_chapter_material(
     let total_chunks = chunks.len();
 
     for (idx, chunk) in chunks.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled.into());
+        }
         let prompt = format!(
             "Book: {book_title}\nChapter: {chapter_title} (Excerpt {} of {total_chunks})\n\nEXCERPT TEXT:\n{chunk}",
             idx + 1
@@ -429,6 +444,7 @@ async fn prepare_chapter_material(
             provider.model(),
             Some((idx + 1, total_chunks)),
             true,
+            cancel,
         );
         let notes: ChunkNotesOutput = generate_structured_streaming(
             provider,
@@ -437,9 +453,9 @@ async fn prepare_chapter_material(
             2,
             on_token,
             on_attempt,
+            Some(cancel),
         )
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
+        .await?;
 
         let mut lines = vec![format!("### Excerpt {}/{total_chunks}", idx + 1)];
         if !notes.events.is_empty() {
@@ -476,14 +492,21 @@ pub async fn process_book(
     provider: Arc<dyn LLMProvider>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<()> {
-    process_book_with_progress(db, book_id, provider, cancel_flag, None).await
+    process_book_with_progress(
+        db,
+        book_id,
+        provider,
+        CancelToken::from_flag(cancel_flag),
+        None,
+    )
+    .await
 }
 
 pub async fn process_book_with_progress(
     db: &Database,
     book_id: &str,
     provider: Arc<dyn LLMProvider>,
-    cancel_flag: Arc<AtomicBool>,
+    cancel: CancelToken,
     progress_hub: Option<ProgressHub>,
 ) -> Result<()> {
     let book = db
@@ -521,30 +544,8 @@ pub async fn process_book_with_progress(
             last_chapter_idx = story_idx;
             last_chapter_title = ch.title.clone();
 
-            if cancel_flag.load(Ordering::Relaxed) {
-                db.update_book_status(book_id, "paused", None, None, None)?;
-                if let Some(ref hub) = progress_hub {
-                    hub.publish(GenerationProgress {
-                        book_id: book_id.to_string(),
-                        status: "paused".into(),
-                        chapter_index: story_idx,
-                        total_chapters,
-                        chapter_title: ch.title.clone(),
-                        provider: provider.name().into(),
-                        model: provider.model().into(),
-                        phase: "paused".into(),
-                        milestone: "Generation paused.".into(),
-                        chunk_current: None,
-                        chunk_total: None,
-                        attempt: 1,
-                        tokens_received: 0,
-                        chars_received: 0,
-                        tokens_per_sec: 0.0,
-                        elapsed_ms: 0,
-                        last_error: None,
-                    });
-                }
-                return Ok(());
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled.into());
             }
 
             let prev_snap = db.get_chapter_snapshot(book_id, story_idx - 1)?;
@@ -585,6 +586,7 @@ pub async fn process_book_with_progress(
                 &ch.title,
                 &ch.text,
                 progress_hub.as_ref(),
+                &cancel,
             )
             .await?;
             let material_label = if was_chunked {
@@ -628,6 +630,7 @@ pub async fn process_book_with_progress(
                 provider.model(),
                 None,
                 false,
+                &cancel,
             );
 
             let delta: ChapterDeltaOutput = generate_structured_streaming(
@@ -637,9 +640,13 @@ pub async fn process_book_with_progress(
                 2,
                 on_token,
                 on_attempt,
+                Some(&cancel),
             )
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .await?;
+
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled.into());
+            }
 
             if let Some(ref hub) = progress_hub {
                 hub.publish(GenerationProgress {
@@ -874,29 +881,59 @@ pub async fn process_book_with_progress(
     .await;
 
     if let Err(err) = run_result {
-        error!("Generation failed for book {book_id}: {err:?}");
-        let msg = err.to_string();
-        let _ = db.update_book_status(book_id, "error", Some(&msg), None, None);
-        if let Some(ref hub) = progress_hub {
-            hub.publish(GenerationProgress {
-                book_id: book_id.to_string(),
-                status: "error".into(),
-                chapter_index: last_chapter_idx,
-                total_chapters,
-                chapter_title: last_chapter_title,
-                provider: provider.name().into(),
-                model: provider.model().into(),
-                phase: "error".into(),
-                milestone: "Generation failed".into(),
-                chunk_current: None,
-                chunk_total: None,
-                attempt: 1,
-                tokens_received: 0,
-                chars_received: 0,
-                tokens_per_sec: 0.0,
-                elapsed_ms: 0,
-                last_error: Some(msg),
-            });
+        let is_cancelled = matches!(
+            err.downcast_ref::<ProviderError>(),
+            Some(ProviderError::Cancelled)
+        ) || cancel.is_cancelled();
+
+        if is_cancelled {
+            let _ = db.update_book_status(book_id, "paused", None, None, None);
+            if let Some(ref hub) = progress_hub {
+                hub.publish(GenerationProgress {
+                    book_id: book_id.to_string(),
+                    status: "paused".into(),
+                    chapter_index: last_chapter_idx,
+                    total_chapters,
+                    chapter_title: last_chapter_title,
+                    provider: provider.name().into(),
+                    model: provider.model().into(),
+                    phase: "paused".into(),
+                    milestone: "Generation paused.".into(),
+                    chunk_current: None,
+                    chunk_total: None,
+                    attempt: 1,
+                    tokens_received: 0,
+                    chars_received: 0,
+                    tokens_per_sec: 0.0,
+                    elapsed_ms: 0,
+                    last_error: None,
+                });
+            }
+        } else {
+            error!("Generation failed for book {book_id}: {err:?}");
+            let msg = err.to_string();
+            let _ = db.update_book_status(book_id, "error", Some(&msg), None, None);
+            if let Some(ref hub) = progress_hub {
+                hub.publish(GenerationProgress {
+                    book_id: book_id.to_string(),
+                    status: "error".into(),
+                    chapter_index: last_chapter_idx,
+                    total_chapters,
+                    chapter_title: last_chapter_title,
+                    provider: provider.name().into(),
+                    model: provider.model().into(),
+                    phase: "error".into(),
+                    milestone: "Generation failed".into(),
+                    chunk_current: None,
+                    chunk_total: None,
+                    attempt: 1,
+                    tokens_received: 0,
+                    chars_received: 0,
+                    tokens_per_sec: 0.0,
+                    elapsed_ms: 0,
+                    last_error: Some(msg),
+                });
+            }
         }
     }
 
@@ -905,7 +942,8 @@ pub async fn process_book_with_progress(
 
 struct RunningJob {
     handle: JoinHandle<()>,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
+    done_rx: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -962,8 +1000,9 @@ impl BookGenerationManager {
         let m_name = model_name.or(Some(book.model_name.as_str()));
         let provider = create_provider(config, p_name, m_name).map_err(|e| anyhow!("{e}"))?;
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
         let cancel_clone = cancel.clone();
+        let (done_tx, done_rx) = watch::channel(false);
         let db = self.db.clone();
         let bid = book_id.to_string();
         let jobs_ref = self.jobs.clone();
@@ -974,19 +1013,41 @@ impl BookGenerationManager {
             if let Ok(mut map) = jobs_ref.lock() {
                 map.remove(&bid);
             }
+            let _ = done_tx.send(true);
         });
 
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(book_id.to_string(), RunningJob { handle, cancel });
+        self.jobs.lock().unwrap().insert(
+            book_id.to_string(),
+            RunningJob {
+                handle,
+                cancel,
+                done_rx,
+            },
+        );
         Ok(true)
     }
 
-    pub fn pause(&self, book_id: &str) -> bool {
-        let jobs = self.jobs.lock().unwrap();
-        if let Some(job) = jobs.get(book_id) {
-            job.cancel.store(true, Ordering::Relaxed);
+    pub async fn pause(&self, book_id: &str) -> bool {
+        let maybe_wait = {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.get(book_id).map(|job| {
+                job.cancel.cancel();
+                job.done_rx.clone()
+            })
+        };
+
+        if let Some(mut done_rx) = maybe_wait {
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                if *done_rx.borrow_and_update() {
+                    return;
+                }
+                while done_rx.changed().await.is_ok() {
+                    if *done_rx.borrow() {
+                        break;
+                    }
+                }
+            })
+            .await;
             true
         } else {
             false

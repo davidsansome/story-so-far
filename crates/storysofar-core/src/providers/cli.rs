@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::models::ModelInfo;
 use crate::progress::{StreamChunk, StreamTokenCallback};
-use crate::providers::{LLMProvider, ProviderError};
+use crate::providers::{CancelToken, LLMProvider, ProviderError};
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::Value;
@@ -160,13 +160,32 @@ fn extract_stream_json_delta(obj: &Value) -> Option<(bool, String)> {
     None
 }
 
+async fn terminate_child_process(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = tk.status().await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn run_cli_streaming(
     cli_path: &str,
     args: &[String],
     stdin_text: &str,
     timeout_secs: u64,
     on_token: Option<StreamTokenCallback>,
+    cancel: Option<&CancelToken>,
 ) -> Result<String, ProviderError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ProviderError::Cancelled);
+    }
+
     let resolved = resolve_cli_path(cli_path).ok_or_else(|| {
         ProviderError::Message(format!(
             "CLI executable '{cli_path}' was not found on PATH. Install it or configure its path."
@@ -176,15 +195,31 @@ async fn run_cli_streaming(
     let mut cmd = spawn_command(&resolved, args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| ProviderError::Message(format!("Failed to launch CLI '{cli_path}': {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+        let write_fut = async {
+            let _ = stdin.write_all(stdin_text.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        };
+        if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    drop(stdin);
+                    terminate_child_process(&mut child).await;
+                    return Err(ProviderError::Cancelled);
+                }
+                _ = write_fut => {}
+            }
+        } else {
+            write_fut.await;
+        }
     }
 
     let stdout = child
@@ -201,82 +236,135 @@ async fn run_cli_streaming(
         buf
     });
 
-    let read_fut = async {
-        let mut reader = BufReader::new(stdout).lines();
-        let mut streamed_text = String::new();
-        let mut final_result_line: Option<String> = None;
-        let mut all_lines = Vec::new();
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    tokio::pin!(deadline);
 
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    let mut reader = BufReader::new(stdout).lines();
+    let mut streamed_text = String::new();
+    let mut final_result_line: Option<String> = None;
+    let mut all_lines = Vec::new();
+
+    loop {
+        let next_line = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    terminate_child_process(&mut child).await;
+                    stderr_task.abort();
+                    return Err(ProviderError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    terminate_child_process(&mut child).await;
+                    stderr_task.abort();
+                    return Err(ProviderError::Message(format!(
+                        "CLI '{cli_path}' timed out after {timeout_secs}s."
+                    )));
+                }
+                res = reader.next_line() => res,
             }
-            all_lines.push(trimmed.to_string());
+        } else {
+            tokio::select! {
+                _ = &mut deadline => {
+                    terminate_child_process(&mut child).await;
+                    stderr_task.abort();
+                    return Err(ProviderError::Message(format!(
+                        "CLI '{cli_path}' timed out after {timeout_secs}s."
+                    )));
+                }
+                res = reader.next_line() => res,
+            }
+        };
 
-            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-                if let Some((is_thinking, delta)) = extract_stream_json_delta(&obj) {
-                    if !delta.is_empty() {
-                        if !is_thinking {
-                            streamed_text.push_str(&delta);
-                        }
-                        if let Some(ref cb) = on_token {
-                            let est_tokens = ((delta.len().max(1) + 3) / 4) as u64;
-                            if is_thinking {
-                                cb(StreamChunk::Thinking(&delta, est_tokens));
-                            } else {
-                                cb(StreamChunk::Content(&delta, est_tokens));
-                            }
+        let Ok(Some(line)) = next_line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        all_lines.push(trimmed.to_string());
+
+        if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+            if let Some((is_thinking, delta)) = extract_stream_json_delta(&obj) {
+                if !delta.is_empty() {
+                    if !is_thinking {
+                        streamed_text.push_str(&delta);
+                    }
+                    if let Some(ref cb) = on_token {
+                        let est_tokens = ((delta.len().max(1) + 3) / 4) as u64;
+                        if is_thinking {
+                            cb(StreamChunk::Thinking(&delta, est_tokens));
+                        } else {
+                            cb(StreamChunk::Content(&delta, est_tokens));
                         }
                     }
                 }
-                if obj.get("structured_output").is_some()
-                    || obj.get("type").and_then(|v| v.as_str()) == Some("result")
-                {
-                    final_result_line = Some(trimmed.to_string());
-                }
+            }
+            if obj.get("structured_output").is_some()
+                || obj.get("type").and_then(|v| v.as_str()) == Some("result")
+            {
+                final_result_line = Some(trimmed.to_string());
             }
         }
+    }
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| ProviderError::Message(format!("CLI '{cli_path}' wait error: {e}")))?;
-        let stderr_str = stderr_task.await.unwrap_or_default();
-
-        if !status.success() {
-            let code = status.code().unwrap_or(-1);
-            let detail = if !stderr_str.trim().is_empty() {
-                stderr_str.trim().to_string()
-            } else {
-                all_lines.join("\n").chars().take(500).collect()
-            };
-            return Err(ProviderError::Message(format!(
-                "CLI '{cli_path}' exited with code {code}: {detail}"
-            )));
+    let status = if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            _ = tok.cancelled() => {
+                terminate_child_process(&mut child).await;
+                stderr_task.abort();
+                return Err(ProviderError::Cancelled);
+            }
+            _ = &mut deadline => {
+                terminate_child_process(&mut child).await;
+                stderr_task.abort();
+                return Err(ProviderError::Message(format!(
+                    "CLI '{cli_path}' timed out after {timeout_secs}s."
+                )));
+            }
+            res = child.wait() => res.map_err(|e| ProviderError::Message(format!("CLI '{cli_path}' wait error: {e}")))?,
         }
-
-        if let Some(res_line) = final_result_line {
-            return Ok(res_line);
+    } else {
+        tokio::select! {
+            _ = &mut deadline => {
+                terminate_child_process(&mut child).await;
+                stderr_task.abort();
+                return Err(ProviderError::Message(format!(
+                    "CLI '{cli_path}' timed out after {timeout_secs}s."
+                )));
+            }
+            res = child.wait() => res.map_err(|e| ProviderError::Message(format!("CLI '{cli_path}' wait error: {e}")))?,
         }
-        if !streamed_text.trim().is_empty() {
-            return Ok(streamed_text);
-        }
-        let joined = all_lines.join("\n");
-        if joined.trim().is_empty() {
-            return Err(ProviderError::Message(format!(
-                "CLI '{cli_path}' returned empty output. stderr: {}",
-                stderr_str.trim().chars().take(300).collect::<String>()
-            )));
-        }
-        Ok(joined)
     };
+    let stderr_str = stderr_task.await.unwrap_or_default();
 
-    timeout(Duration::from_secs(timeout_secs), read_fut)
-        .await
-        .map_err(|_| {
-            ProviderError::Message(format!("CLI '{cli_path}' timed out after {timeout_secs}s."))
-        })?
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        let detail = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
+        } else {
+            all_lines.join("\n").chars().take(500).collect()
+        };
+        return Err(ProviderError::Message(format!(
+            "CLI '{cli_path}' exited with code {code}: {detail}"
+        )));
+    }
+
+    if let Some(res_line) = final_result_line {
+        return Ok(res_line);
+    }
+    if !streamed_text.trim().is_empty() {
+        return Ok(streamed_text);
+    }
+    let joined = all_lines.join("\n");
+    if joined.trim().is_empty() {
+        return Err(ProviderError::Message(format!(
+            "CLI '{cli_path}' returned empty output. stderr: {}",
+            stderr_str.trim().chars().take(300).collect::<String>()
+        )));
+    }
+    Ok(joined)
 }
 
 pub async fn list_agy_models(cli_path: &str) -> Vec<ModelInfo> {
@@ -429,7 +517,7 @@ impl LLMProvider for ClaudeCliProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
-        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None, None)
             .await
     }
 
@@ -439,6 +527,7 @@ impl LLMProvider for ClaudeCliProvider {
         user_prompt: &str,
         json_schema: &Value,
         on_token: Option<StreamTokenCallback>,
+        cancel: Option<&CancelToken>,
     ) -> Result<String, ProviderError> {
         let schema_str = serde_json::to_string(json_schema).unwrap_or_default();
         let mut args = vec![
@@ -456,7 +545,7 @@ impl LLMProvider for ClaudeCliProvider {
             args.push("--model".into());
             args.push(self.model.clone());
         }
-        run_cli_streaming(&self.cli_path, &args, user_prompt, 600, on_token).await
+        run_cli_streaming(&self.cli_path, &args, user_prompt, 600, on_token, cancel).await
     }
 }
 
@@ -494,7 +583,7 @@ impl LLMProvider for AgyCliProvider {
         user_prompt: &str,
         json_schema: &Value,
     ) -> Result<String, ProviderError> {
-        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None)
+        self.complete_raw_streaming(system_prompt, user_prompt, json_schema, None, None)
             .await
     }
 
@@ -504,6 +593,7 @@ impl LLMProvider for AgyCliProvider {
         user_prompt: &str,
         json_schema: &Value,
         on_token: Option<StreamTokenCallback>,
+        cancel: Option<&CancelToken>,
     ) -> Result<String, ProviderError> {
         let schema_str = serde_json::to_string(json_schema).unwrap_or_default();
         let mut args = vec![
@@ -520,6 +610,6 @@ impl LLMProvider for AgyCliProvider {
         let combined = format!(
             "SYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER TASK:\n{user_prompt}\n\nReturn ONLY a valid JSON object matching the schema."
         );
-        run_cli_streaming(&self.cli_path, &args, &combined, 600, on_token).await
+        run_cli_streaming(&self.cli_path, &args, &combined, 600, on_token, cancel).await
     }
 }

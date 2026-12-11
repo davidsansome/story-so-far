@@ -12,8 +12,9 @@ use storysofar_core::config::AppConfig;
 use storysofar_core::db::Database;
 use storysofar_core::models::{ParsedBook, ParsedChapter};
 use storysofar_core::parsers::hashing::koreader_partial_md5;
-use storysofar_core::pipeline::process_book;
-use storysofar_core::providers::{LLMProvider, ProviderError};
+use storysofar_core::pipeline::{process_book, process_book_with_progress};
+use storysofar_core::progress::ProgressHub;
+use storysofar_core::providers::{CancelToken, LLMProvider, ProviderError};
 use storysofar_core::server::{build_router, AppState};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -747,4 +748,88 @@ async fn test_sync_upload_new_book_dedupe_and_auth() {
     let auth_json: Value =
         serde_json::from_slice(&auth.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(auth_json["already_existed"], true);
+}
+
+struct HangingLLMProvider {
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl LLMProvider for HangingLLMProvider {
+    fn name(&self) -> &str {
+        "hanging"
+    }
+    fn model(&self) -> &str {
+        "hanging-1"
+    }
+    async fn complete_raw(
+        &self,
+        _system_prompt: &str,
+        _user_prompt: &str,
+        _json_schema: &Value,
+    ) -> Result<String, ProviderError> {
+        self.started.notify_one();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        Ok("{}".into())
+    }
+}
+
+#[tokio::test]
+async fn test_pause_interrupts_in_flight_llm_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::new(tmp.path().join("storysofar.db")).unwrap();
+
+    let book = make_test_book(
+        "Long Wait",
+        "Chapter 1 text that would take forever.",
+        Some("Chapter 2 text."),
+    );
+    let book_id = db
+        .create_book(&book, "long.epub", "hanging", "hanging-1", None, None, None, None)
+        .unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(HangingLLMProvider {
+        started: started.clone(),
+    });
+    let cancel = CancelToken::new();
+    let hub = ProgressHub::new();
+
+    let db_clone = db.clone();
+    let bid_clone = book_id.clone();
+    let cancel_clone = cancel.clone();
+    let hub_clone = hub.clone();
+
+    let handle = tokio::spawn(async move {
+        process_book_with_progress(&db_clone, &bid_clone, provider, cancel_clone, Some(hub_clone))
+            .await
+    });
+
+    // Wait until the LLM call is actually in-flight
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("LLM call should start promptly");
+
+    let t0 = std::time::Instant::now();
+    cancel.cancel();
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("Pause should interrupt in-flight LLM immediately, not wait 30s")
+        .unwrap();
+    assert!(res.is_ok());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "Expected immediate stop, took {:?}",
+        t0.elapsed()
+    );
+
+    let updated = db.get_book(&book_id).unwrap().unwrap();
+    assert_eq!(updated.status, "paused");
+    assert_eq!(updated.last_error, None);
+    assert_eq!(updated.generated_chapters, 0);
+
+    let latest_progress = hub.latest(&book_id).expect("Expected paused progress event");
+    assert_eq!(latest_progress.status, "paused");
+    assert_eq!(latest_progress.phase, "paused");
 }
